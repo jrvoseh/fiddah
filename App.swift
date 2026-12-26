@@ -146,110 +146,301 @@ let films: [Film] = [
     Film(name: "Neon Night", wb: [1.1, 0.96, 1.08], sat: 1.3, con: 1.1, tint: [0.005, -0.01, 0.05], halation: 1.1, group: "سينما")
 ]
 
-/// Builds a 3D lookup table for one film (characteristic curve + colour)
-func makeCube(_ film: Film, size: Int = 32) -> Data {
-    func linear(_ c: Float) -> Float { c <= 0.04045 ? c / 12.92 : powf((c + 0.055) / 1.055, 2.4) }
-    func curve(_ h: Float) -> Float {
-        let x: Float = log2f(max(h, 0.00001) / 0.18)
-        let z: Float = 0.15 + (1 - film.con) * 0.16
-        return 1 / (1 + expf(-1.1 * film.con * (x - z)))
-    }
-    var cube = [Float]()
-    cube.reserveCapacity(size * size * size * 4)
-    let top = Float(size - 1)
-    for bi in 0..<size {
-        for gi in 0..<size {
-            for ri in 0..<size {
-                let r0 = linear(Float(ri) / top) * film.wb[0]
-                let g0 = linear(Float(gi) / top) * film.wb[1]
-                let b0 = linear(Float(bi) / top) * film.wb[2]
-                var r: Float = 0.94 * r0 + 0.05 * g0 + 0.01 * b0
-                var g: Float = 0.03 * r0 + 0.94 * g0 + 0.03 * b0
-                var b: Float = 0.01 * r0 + 0.05 * g0 + 0.94 * b0
-                if film.red {
-                    let nr: Float = 0.95 * r + 0.35 * g
-                    let ng: Float = 0.55 * g + 0.04 * r
-                    let nb: Float = 0.14 * b + 0.03 * g
-                    r = nr; g = ng; b = nb
-                }
-                var out: [Float]
-                if film.mono {
-                    let y: Float = curve(0.28 * r + 0.45 * g + 0.27 * b)
-                    out = [y, y, y]
-                } else {
-                    out = [curve(r), curve(g), curve(b)]
-                    let y: Float = 0.3 * out[0] + 0.59 * out[1] + 0.11 * out[2]
-                    let d: [Float] = [out[0] - y, out[1] - y, out[2] - y]
-                    var w: [Float] = [max(d[0], 0), max(d[1], 0), max(d[2], 0)]
-                    let total: Float = max(w[0] + w[1] + w[2], 0.0001)
-                    w = [w[0] / total, w[1] / total, w[2] / total]
-                    let hue: Float = w[0] * film.hs[0] + w[1] * film.hs[1] + w[2] * film.hs[2]
-                    for i in 0..<3 { out[i] = y + d[i] * film.sat * hue }
-                }
-                for i in 0..<3 {
-                    let c = min(max(out[i], 0), 1)
-                    let shadow: Float = film.tint[i] * (1 - c) * (1 - c)
-                    let high: Float = film.htint[i] * c * c * (1.5 - c)
-                    let toned: Float = min(max(c + shadow + high, 0), 1)
-                    cube.append(film.fade + (1 - film.fade) * toned)
-                }
-                cube.append(1)
-            }
-        }
-    }
-    return cube.withUnsafeBufferPointer { Data(buffer: $0) }
-}
-
 struct Look {
-    var cube: Data = makeCube(films[0])
-    var halation: Float = films[0].halation
-    var grain: Float = 0.5
+    var halation: Float = 1
+    var grain: Float = 1
+    var bloom: Float = 1
+    var contrast: Float = 1
+    var saturation: Float = 1
     var film: Film = films[0]
 }
 
-func develop(_ input: CIImage, _ look: Look) -> CIImage {
-    let extent = input.extent
-    var image = input
+/// Silver-halide crystals per pixel and layer for each film: fewer crystals means coarser grain
+let filmCrystals: [String: Float] = [
+    "Provia": 220, "Velvia": 300, "Astia": 220, "Classic Chrome": 220, "Classic Neg": 120, "Eterna": 200,
+    "Acros": 240, "Amman 640T": 150, "Petra Blue": 120, "Wadi Red": 100, "Golden 200": 130,
+    "Portrait 400": 180, "Street 400": 90, "CCD 2003": 200, "D Classic": 200, "Cyber Shot": 220,
+    "Pocket Flash": 150, "Super 8": 60, "8mm Mono": 55, "VHS 90s": 110, "DV Cam": 150, "Instant": 130,
+    "Instant Cool": 130, "Toy Cam": 90, "Teal Orange": 200, "Noir": 90, "Bleach": 100, "Neon Night": 120
+]
 
-    if look.halation > 0.01 {
-        let k = CGFloat(look.halation)
-        let bright = input.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: 1.2 * k, y: 1.2 * k, z: 1.2 * k, w: 0),
-            "inputGVector": CIVector(x: 0.07 * k, y: 0.07 * k, z: 0.07 * k, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-            "inputBiasVector": CIVector(x: -2.8 * k, y: -0.17 * k, z: 0, w: 0)
-        ]).applyingFilter("CIColorClamp")
-        let glow = bright.clampedToExtent()
-            .applyingGaussianBlur(sigma: Double(extent.width) * 0.008)
-            .cropped(to: extent)
-        image = glow.applyingFilter("CIScreenBlendMode", parameters: ["inputBackgroundImage": image])
+// MARK: - Film engine (Metal)
+
+/// Compiled on the phone when the app starts
+let filmKernels = #"""
+#include <metal_stdlib>
+using namespace metal;
+
+struct Params { float4 wbEv; float4 tintCon; float4 htintSat; float4 hsFade; float4 grain; float4 glow; };
+
+// ---- core (plain math, shared by all kernels) ----
+static inline float toLinear(float c) { return c <= 0.04045f ? c / 12.92f : pow((c + 0.055f) / 1.055f, 2.4f); }
+static inline float3 toLinear3(float3 c) { return float3(toLinear(c.x), toLinear(c.y), toLinear(c.z)); }
+
+static inline float hashNoise(float2 p, float k) {
+    float3 q = fract(float3(p.x, p.y, p.x) * 0.1031f + k * 0.013f);
+    q += dot(q, float3(q.y, q.z, q.x) + 33.33f);
+    return fract((q.x + q.y) * q.z);
+}
+static inline float valueNoise(float2 p, float k) {
+    float2 i = floor(p);
+    float2 f = p - i;
+    float a = hashNoise(i, k);
+    float b = hashNoise(i + float2(1.0f, 0.0f), k);
+    float c = hashNoise(i + float2(0.0f, 1.0f), k);
+    float d = hashNoise(i + float2(1.0f, 1.0f), k);
+    float2 u = f * f * (3.0f - 2.0f * f);
+    float v = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    float2 w = (1.0f - u) * (1.0f - u) + u * u;
+    return (v - 0.5f) * 3.46f / sqrt(w.x * w.y);
+}
+// characteristic curve, grain in the negative, then the scan
+static inline float developLayer(float H, float layer, float2 pos, float con, float amount, float crystals, float cell, float seed) {
+    float x = log2(max(H, 0.00001f) / 0.18f);
+    float p = 1.0f / (1.0f + exp(-1.1f * (x - 0.15f)));
+    float2 q = pos / cell;
+    float n = 0.68f * valueNoise(q, seed + layer)
+            + 0.45f * valueNoise(q * 1.9f + 7.0f, seed + layer + 31.0f)
+            + 0.30f * valueNoise(q * 0.55f + 13.0f, seed + layer + 57.0f);
+    p = clamp(p + amount * sqrt(p * (1.0f - p) / crystals) * n, 0.0015f, 0.999f);
+    float s = log(p / (1.0f - p)) / 1.1f + 0.15f;
+    float z = 0.15f + (1.0f - con) * 0.16f;
+    return 1.0f / (1.0f + exp(-1.1f * con * (s - z)));
+}
+static inline float3 filmPixel(float3 encoded, float halo, float2 pos, Params u) {
+    float3 lin = toLinear3(encoded) * u.wbEv.xyz;
+    // halation (red-orange) and a soft neutral bloom, added to the exposure
+    lin += halo * u.glow.x * float3(1.0f, 0.24f, 0.06f) + float3(halo * u.glow.y * 0.3f);
+    lin *= exp2(u.wbEv.w);
+    float r = 0.94f * lin.x + 0.05f * lin.y + 0.01f * lin.z;
+    float g = 0.03f * lin.x + 0.94f * lin.y + 0.03f * lin.z;
+    float b = 0.01f * lin.x + 0.05f * lin.y + 0.94f * lin.z;
+    float con = u.tintCon.w;
+    float amount = u.grain.x, crystals = u.grain.y, cell = u.grain.z, seed = u.grain.w;
+    float mode = u.glow.z;
+    float3 c;
+    if (mode > 0.5f && mode < 1.5f) {
+        float y = developLayer(0.28f * r + 0.45f * g + 0.27f * b, 1.0f, pos, con, amount, crystals, cell, seed);
+        c = float3(y, y, y);
+    } else {
+        if (mode > 1.5f) {
+            float nr = 0.95f * r + 0.35f * g;
+            float ng = 0.55f * g + 0.04f * r;
+            float nb = 0.14f * b + 0.03f * g;
+            r = nr; g = ng; b = nb;
+        }
+        c = float3(developLayer(r, 1.0f, pos, con, amount, crystals, cell, seed),
+                   developLayer(g, 2.0f, pos, con, amount, crystals, cell, seed),
+                   developLayer(b, 3.0f, pos, con, amount, crystals, cell, seed));
+        float y = dot(c, float3(0.3f, 0.59f, 0.11f));
+        float3 d = c - y;
+        float3 w = max(d, float3(0.0f, 0.0f, 0.0f));
+        w /= max(w.x + w.y + w.z, 0.0001f);
+        c = clamp(float3(y, y, y) + d * u.htintSat.w * dot(w, u.hsFade.xyz), float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f));
+    }
+    c += u.tintCon.xyz * (1.0f - c) * (1.0f - c) + u.htintSat.xyz * c * c * (1.5f - c);
+    c = clamp(c, float3(0.0f, 0.0f, 0.0f), float3(1.0f, 1.0f, 1.0f));
+    return float3(u.hsFade.w, u.hsFade.w, u.hsFade.w) + (1.0f - u.hsFade.w) * c;
+}
+static inline float brightness(float3 encoded) {
+    float3 l = toLinear3(encoded);
+    float t = clamp((max(l.x, max(l.y, l.z)) - 0.5f) / 0.45f, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+// ---- end core ----
+
+kernel void highlights(texture2d<float, access::sample> input [[texture(0)]],
+                       texture2d<float, access::write> output [[texture(1)]],
+                       uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(output.get_width(), output.get_height());
+    float total = 0.0f;
+    for (int y = 0; y < 3; y++) {
+        for (int x = 0; x < 3; x++) {
+            float2 uv = (float2(id) + (float2(x, y) + 0.5f) / 3.0f) / size;
+            total += brightness(input.sample(s, uv).xyz);
+        }
+    }
+    output.write(float4(total / 9.0f, 0.0f, 0.0f, 1.0f), id);
+}
+
+kernel void blur(texture2d<float, access::sample> input [[texture(0)]],
+                 texture2d<float, access::write> output [[texture(1)]],
+                 constant float2 &step [[buffer(0)]],
+                 uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 size = float2(output.get_width(), output.get_height());
+    float2 uv = (float2(id) + 0.5f) / size;
+    float total = 0.0f, weight = 0.0f;
+    for (int i = -8; i <= 8; i++) {
+        float g = exp(-float(i * i) / 24.0f);
+        total += g * input.sample(s, uv + step * float(i)).x;
+        weight += g;
+    }
+    output.write(float4(total / weight, 0.0f, 0.0f, 1.0f), id);
+}
+
+kernel void film(texture2d<float, access::read> input [[texture(0)]],
+                 texture2d<float, access::write> output [[texture(1)]],
+                 texture2d<float, access::sample> glow [[texture(2)]],
+                 constant Params &u [[buffer(0)]],
+                 uint2 id [[thread_position_in_grid]]) {
+    constexpr sampler s(filter::linear, address::clamp_to_edge);
+    float2 uv = (float2(id) + 0.5f) / float2(output.get_width(), output.get_height());
+    float3 c = filmPixel(input.read(id).xyz, glow.sample(s, uv).x, float2(id), u);
+    output.write(float4(c, 1.0f), id);
+}
+"""#
+
+struct FilmParams {
+    var wbEv: SIMD4<Float>
+    var tintCon: SIMD4<Float>
+    var htintSat: SIMD4<Float>
+    var hsFade: SIMD4<Float>
+    var grain: SIMD4<Float>
+    var glow: SIMD4<Float>
+}
+
+private struct FilmPipelines {
+    let device: MTLDevice
+    let highlights: MTLComputePipelineState
+    let blur: MTLComputePipelineState
+    let film: MTLComputePipelineState
+
+    static var failure = ""
+
+    static let shared: FilmPipelines? = {
+        guard let device = MTLCreateSystemDefaultDevice() else { return nil }
+        do {
+            let library = try device.makeLibrary(source: filmKernels, options: nil)
+            func pipeline(_ name: String) throws -> MTLComputePipelineState {
+                guard let function = library.makeFunction(name: name) else {
+                    throw NSError(domain: "fidda", code: 1, userInfo: [NSLocalizedDescriptionKey: "missing " + name])
+                }
+                return try device.makeComputePipelineState(function: function)
+            }
+            return FilmPipelines(device: device, highlights: try pipeline("highlights"),
+                                 blur: try pipeline("blur"), film: try pipeline("film"))
+        } catch {
+            failure = String(describing: error)
+            return nil
+        }
+    }()
+}
+
+/// Every pixel goes through the film curve, the grain and the halation on the GPU.
+/// Each user (preview, video, photo) owns one engine and calls it from one thread at a time.
+final class FilmEngine {
+    private struct Buffers {
+        let input: MTLTexture
+        let output: MTLTexture
+        let glowA: MTLTexture
+        let glowB: MTLTexture
     }
 
-    if let space = CGColorSpace(name: CGColorSpace.sRGB) {
-        image = image.applyingFilter("CIColorCubeWithColorSpace", parameters: [
-            "inputCubeDimension": 32,
-            "inputCubeData": look.cube,
-            "inputColorSpace": space
-        ])
+    static var failure: String {
+        _ = FilmPipelines.shared
+        return FilmPipelines.failure
     }
 
-    if look.grain > 0.01, let noise = CIFilter(name: "CIRandomGenerator")?.outputImage {
-        let scale = max(extent.width / 1400, 1)
-        let amp = CGFloat(look.grain) * 0.35
-        let bias = 0.5 - amp / 2
-        let moved = noise
-            .transformed(by: CGAffineTransform(translationX: CGFloat.random(in: -500...0), y: CGFloat.random(in: -500...0)))
-            .transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let grain = moved.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: amp, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: amp, y: 0, z: 0, w: 0),
-            "inputBVector": CIVector(x: amp, y: 0, z: 0, w: 0),
-            "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0),
-            "inputBiasVector": CIVector(x: bias, y: bias, z: bias, w: 1)
-        ]).cropped(to: extent)
-        image = grain.applyingFilter("CISoftLightBlendMode", parameters: ["inputBackgroundImage": image])
+    private let commands = FilmPipelines.shared?.device.makeCommandQueue()
+    private lazy var context: CIContext? = commands.map { CIContext(mtlCommandQueue: $0) }
+    private var ring: [Buffers] = []
+    private var next = 0
+
+    private func buffers(width: Int, height: Int, device: MTLDevice) -> Buffers? {
+        if let first = ring.first, first.input.width != width || first.input.height != height {
+            ring = []
+            next = 0
+        }
+        if ring.count == 3 {
+            next = (next + 1) % 3
+            return ring[next]
+        }
+        func texture(_ w: Int, _ h: Int, _ format: MTLPixelFormat) -> MTLTexture? {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+            d.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            return device.makeTexture(descriptor: d)
+        }
+        let gw = max(width / 6, 1)
+        let gh = max(height / 6, 1)
+        guard let input = texture(width, height, .rgba8Unorm),
+              let output = texture(width, height, .rgba8Unorm),
+              let glowA = texture(gw, gh, .rgba16Float),
+              let glowB = texture(gw, gh, .rgba16Float) else { return nil }
+        let made = Buffers(input: input, output: output, glowA: glowA, glowB: glowB)
+        ring.append(made)
+        next = ring.count - 1
+        return made
     }
-    return image.cropped(to: extent)
+
+    func develop(_ image: CIImage, _ look: Look) -> CIImage {
+        let extent = image.extent
+        let width = Int(extent.width)
+        let height = Int(extent.height)
+        guard width > 8, height > 8,
+              let pipes = FilmPipelines.shared,
+              let context = context,
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let set = buffers(width: width, height: height, device: pipes.device),
+              let command = commands?.makeCommandBuffer() else { return image }
+
+        let moved = image.transformed(by: CGAffineTransform(translationX: -extent.minX, y: -extent.minY))
+        context.render(moved, to: set.input, commandBuffer: command,
+                       bounds: CGRect(x: 0, y: 0, width: width, height: height), colorSpace: space)
+
+        guard let encoder = command.makeComputeCommandEncoder() else { return image }
+        func run(_ pipeline: MTLComputePipelineState, _ target: MTLTexture) {
+            let w = pipeline.threadExecutionWidth
+            let h = max(pipeline.maxTotalThreadsPerThreadgroup / w, 1)
+            encoder.dispatchThreads(MTLSize(width: target.width, height: target.height, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+        }
+
+        encoder.setComputePipelineState(pipes.highlights)
+        encoder.setTexture(set.input, index: 0)
+        encoder.setTexture(set.glowA, index: 1)
+        run(pipes.highlights, set.glowA)
+
+        let longSide = Float(max(width, height))
+        let reach = max(longSide * 0.00046, 0.5)
+        encoder.setComputePipelineState(pipes.blur)
+        for pass in 0..<4 {
+            let across = pass % 2 == 0
+            let from = across ? set.glowA : set.glowB
+            let to = across ? set.glowB : set.glowA
+            var step = across ? SIMD2<Float>(reach / Float(from.width), 0) : SIMD2<Float>(0, reach / Float(from.height))
+            encoder.setTexture(from, index: 0)
+            encoder.setTexture(to, index: 1)
+            encoder.setBytes(&step, length: MemoryLayout<SIMD2<Float>>.stride, index: 0)
+            run(pipes.blur, to)
+        }
+
+        let film = look.film
+        let mode: Float = film.mono ? 1 : (film.red ? 2 : 0)
+        let halation = min(film.halation * look.halation * 1.15, 3)
+        var params = FilmParams(
+            wbEv: SIMD4<Float>(film.wb[0], film.wb[1], film.wb[2], 0),
+            tintCon: SIMD4<Float>(film.tint[0], film.tint[1], film.tint[2], film.con * look.contrast),
+            htintSat: SIMD4<Float>(film.htint[0], film.htint[1], film.htint[2], film.sat * look.saturation),
+            hsFade: SIMD4<Float>(film.hs[0], film.hs[1], film.hs[2], film.fade),
+            grain: SIMD4<Float>(look.grain, filmCrystals[film.name] ?? 150, max(longSide / 1800, 1), Float.random(in: 0...100)),
+            glow: SIMD4<Float>(halation, 0.1 * look.bloom, mode, 0))
+
+        encoder.setComputePipelineState(pipes.film)
+        encoder.setTexture(set.input, index: 0)
+        encoder.setTexture(set.output, index: 1)
+        encoder.setTexture(set.glowA, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<FilmParams>.stride, index: 0)
+        run(pipes.film, set.output)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+
+        guard command.status == .completed,
+              let result = CIImage(mtlTexture: set.output, options: [.colorSpace: space]) else { return image }
+        return result.transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+    }
 }
 
 func finish(_ input: CIImage, _ film: Film) -> CIImage {
@@ -269,7 +460,7 @@ func finish(_ input: CIImage, _ film: Film) -> CIImage {
             .transformed(by: CGAffineTransform(translationX: unit * CGFloat(film.shift) * 3, y: 0))
             .cropped(to: extent)
         let rest = image.applyingFilter("CIColorMatrix", parameters: ["inputRVector": zero])
-        image = red.applyingFilter("CIAdditionCompositing", parameters: ["inputBackgroundImage": rest]).cropped(to: extent)
+        image = red.applyingFilter("CILinearDodgeBlendMode", parameters: ["inputBackgroundImage": rest]).cropped(to: extent)
     }
     if film.leak > 0, let gradient = CIFilter(name: "CIRadialGradient", parameters: [
         "inputCenter": CIVector(x: extent.minX, y: extent.minY + extent.height * 0.7),
@@ -367,7 +558,7 @@ func simulateCrystals(_ pixels: inout [UInt8], width: Int, height: Int, crystals
 // MARK: - Camera
 
 enum Control: String, CaseIterable, Identifiable {
-    case zoom, ev, iso, shutter, focus, wb, grain, halation
+    case zoom, ev, iso, shutter, focus, wb, grain, halation, bloom, contrast, saturation
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -379,6 +570,9 @@ enum Control: String, CaseIterable, Identifiable {
         case .wb: return L("توازن الأبيض", "WB")
         case .grain: return L("الحبيبات", "Grain")
         case .halation: return L("الهالة", "Halation")
+        case .bloom: return L("التوهج", "Bloom")
+        case .contrast: return L("التباين", "Contrast")
+        case .saturation: return L("تشبع الألوان", "Saturation")
         }
     }
 }
@@ -395,6 +589,8 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     private let lock = NSLock()
     private let photoContext = CIContext()
     private let videoContext = CIContext()
+    private let videoEngine = FilmEngine()
+    private let photoEngine = FilmEngine()
     private var device: AVCaptureDevice?
     private var latestFrame: CIImage?
     private var currentLook = Look()
@@ -420,7 +616,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     @Published var focus: Float = 0.5
     @Published var kelvin: Float = 5200
     @Published var ev: Float = 0
-    @Published var grain: Float = 0.5
+    @Published var grain: Float = 1
+    @Published var bloom: Float = 1
+    @Published var contrast: Float = 1
+    @Published var saturation: Float = 1
     @Published var halation: Float = 1
     @Published var isoRange: ClosedRange<Float> = 50...3200
     @Published var videoMode = false
@@ -436,6 +635,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     func start() {
+        if !FilmEngine.failure.isEmpty { message = "Metal: " + FilmEngine.failure }
         AVCaptureDevice.requestAccess(for: .video) { granted in
             guard granted else {
                 self.show(L("فعّل صلاحية الكاميرا من الإعدادات", "Allow camera access in Settings"))
@@ -666,22 +866,18 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
 
     private func changeFilm() {
         let film = films[filmIndex]
-        let amount = halation
-        frames.async {
-            let cube = makeCube(film)
-            self.lock.lock()
-            self.currentLook.cube = cube
-            self.currentLook.halation = film.halation * amount
-            self.currentLook.film = film
-            self.lock.unlock()
-        }
+        lock.lock()
+        currentLook.film = film
+        lock.unlock()
     }
 
     func updateEffects() {
-        let film = films[filmIndex]
         lock.lock()
         currentLook.grain = grain
-        currentLook.halation = film.halation * halation
+        currentLook.halation = halation
+        currentLook.bloom = bloom
+        currentLook.contrast = contrast
+        currentLook.saturation = saturation
         lock.unlock()
     }
 
@@ -853,7 +1049,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         var target: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &target)
         guard let out = target else { return }
-        let result = finish(develop(image, look), look.film)
+        let result = finish(videoEngine.develop(image, look), look.film)
         videoContext.render(result, to: out, bounds: result.extent, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         adaptor.append(out, withPresentationTime: time)
     }
@@ -873,16 +1069,17 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             DispatchQueue.global(qos: .userInitiated).async {
                 var look = base
                 if usePro { look.grain = 0 }
-                var result = develop(original, look)
+                var result = self.photoEngine.develop(original, look)
                 if usePro {
                     let width = Int(result.extent.width)
                     let height = Int(result.extent.height)
                     var pixels = [UInt8](repeating: 0, count: width * height * 4)
                     self.photoContext.render(result, toBitmap: &pixels, rowBytes: width * 4,
                                              bounds: result.extent, format: .RGBA8, colorSpace: space)
-                    let crystals = max(24, Int(160 - 128 * amount))
-                    simulateCrystals(&pixels, width: width, height: height, crystals: crystals,
-                                     cell: max(1, width / 2000), mono: look.film.mono)
+                    let density = filmCrystals[look.film.name] ?? 150
+                    let crystals = min(max(Int(density / max(amount * amount, 0.25)), 24), 400)
+                    if amount > 0.01 { simulateCrystals(&pixels, width: width, height: height, crystals: crystals,
+                                     cell: max(2, width / 1500), mono: look.film.mono) }
                     result = CIImage(bitmapData: Data(pixels), bytesPerRow: width * 4,
                                      size: CGSize(width: width, height: height), format: .RGBA8, colorSpace: space)
                 }
@@ -946,6 +1143,8 @@ final class Renderer: NSObject, MTKViewDelegate {
     private lazy var commands: MTLCommandQueue? = device?.makeCommandQueue()
     private lazy var context: CIContext? = device.map { CIContext(mtlDevice: $0) }
 
+    private let engine = FilmEngine()
+
     init(camera: Camera) { self.camera = camera }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -957,8 +1156,11 @@ final class Renderer: NSObject, MTKViewDelegate {
               let drawable = view.currentDrawable else { return }
         let size = view.drawableSize
         let scale = max(size.width / frame.extent.width, size.height / frame.extent.height)
-        let small = frame.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        let developed = finish(develop(small, look), look.film)
+        // develop at no more than 1920 px, then fill the screen
+        let limit = min(scale, 1920 / max(frame.extent.width, frame.extent.height))
+        let small = frame.transformed(by: CGAffineTransform(scaleX: limit, y: limit))
+        let finished = finish(engine.develop(small, look), look.film)
+        let developed = finished.transformed(by: CGAffineTransform(scaleX: scale / limit, y: scale / limit))
         let dx = (size.width - developed.extent.width) / 2
         let dy = (size.height - developed.extent.height) / 2
         let image = developed.transformed(by: CGAffineTransform(translationX: dx, y: dy))
@@ -1229,8 +1431,11 @@ struct CameraScreen: View {
         case .shutter: row("1/\(Int(max(camera.shutter.rounded(), 1)))", shutterBinding, 0...Float(shutterSpeeds.count - 1))
         case .focus: row(String(format: "%.2f", camera.focus), bind($camera.focus) { camera.applyFocus() }, 0...1)
         case .wb: row("\(Int(camera.kelvin))K", bind($camera.kelvin) { camera.applyWB() }, 2500...9000)
-        case .grain: row(String(format: "%.1f", camera.grain), bind($camera.grain) { camera.updateEffects() }, 0...1)
-        case .halation: row(String(format: "%.1f", camera.halation), bind($camera.halation) { camera.updateEffects() }, 0...2)
+        case .grain: row(String(format: "%.1f", camera.grain), bind($camera.grain) { camera.updateEffects() }, 0...2)
+        case .halation: row(String(format: "%.1f", camera.halation), bind($camera.halation) { camera.updateEffects() }, 0...3)
+        case .bloom: row(String(format: "%.1f", camera.bloom), bind($camera.bloom) { camera.updateEffects() }, 0...3)
+        case .contrast: row(String(format: "%.2f", camera.contrast), bind($camera.contrast) { camera.updateEffects() }, 0.6...1.4)
+        case .saturation: row(String(format: "%.2f", camera.saturation), bind($camera.saturation) { camera.updateEffects() }, 0...1.6)
         }
     }
 
