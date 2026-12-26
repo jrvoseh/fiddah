@@ -290,6 +290,69 @@ kernel void film(texture2d<float, access::read> input [[texture(0)]],
     float3 c = filmPixel(input.read(id).xyz, glow.sample(s, uv).x, float2(id), u);
     output.write(float4(c, 1.0f), id);
 }
+
+// ---- PRO: physical grain (inhomogeneous Boolean model, Monte Carlo) ----
+struct GrainParams { float4 shape; uint4 job; };   // shape: radius, sigma, strength, mono. job: samples, seed, first row
+
+static inline uint nextRandom(thread uint &state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+static inline float nextFloat(thread uint &state) { return float(nextRandom(state) >> 8) / 16777216.0f; }
+
+kernel void grains(texture2d<float, access::read> input [[texture(0)]],
+                   texture2d<float, access::write> output [[texture(1)]],
+                   constant GrainParams &u [[buffer(0)]],
+                   uint2 gid [[thread_position_in_grid]]) {
+    uint2 id = uint2(gid.x, gid.y + u.job.z);
+    float radius = u.shape.x, sigma = u.shape.y, strength = u.shape.z;
+    bool mono = u.shape.w > 0.5f;
+    uint samples = u.job.x;
+    float3 tone = input.read(id).xyz;
+    float3 covered = float3(0.0f);
+    int2 limit = int2(input.get_width() - 1, input.get_height() - 1);
+    int layers = mono ? 1 : 3;
+    for (int layer = 0; layer < layers; layer++) {
+        float hits = 0.0f;
+        uint jitter = u.job.y + 977u * uint(layer);
+        for (uint k = 0; k < samples; k++) {
+            float a = nextFloat(jitter), b = nextFloat(jitter);
+            float len = sigma * sqrt(-2.0f * log(max(a, 1e-6f)));
+            float2 q = float2(id) + 0.5f + len * float2(cos(6.2831853f * b), sin(6.2831853f * b));
+            int2 low = int2(floor((q - radius) / radius));
+            int2 high = int2(floor((q + radius) / radius));
+            bool hit = false;
+            for (int cy = low.y; cy <= high.y && !hit; cy++) {
+                for (int cx = low.x; cx <= high.x && !hit; cx++) {
+                    int2 at = clamp(int2((float2(cx, cy) + 0.5f) * radius), int2(0), limit);
+                    float density = min(input.read(uint2(at))[layer], 0.985f);
+                    if (density <= 0.0f) continue;
+                    float mean = -log(1.0f - density) * 0.31830989f;
+                    uint state = (uint(cx) * 1597334677u) ^ (uint(cy) * 3812015801u) ^ (u.job.y + uint(layer) * 2654435761u);
+                    nextRandom(state);
+                    float term = exp(-mean), sum = term, pick = nextFloat(state);
+                    int count = 0;
+                    while (pick > sum && count < 12) { count++; term *= mean / float(count); sum += term; }
+                    for (int g = 0; g < count; g++) {
+                        float gx = nextFloat(state), gy = nextFloat(state);
+                        float2 delta = (float2(cx, cy) + float2(gx, gy)) * radius - q;
+                        if (dot(delta, delta) <= radius * radius) { hit = true; break; }
+                    }
+                }
+            }
+            if (hit) hits += 1.0f;
+        }
+        covered[layer] = hits / float(samples);
+    }
+    if (mono) covered = float3(covered.x);
+    // mostly shared between the dye layers, and quieter in deep shadows
+    float3 noise = covered - tone;
+    noise = mix(noise, float3((noise.x + noise.y + noise.z) / 3.0f), 0.55f);
+    float light = smoothstep(0.0f, 0.22f, dot(tone, float3(0.3f, 0.59f, 0.11f)));
+    float3 result = tone + noise * strength * (0.35f + 0.65f * light);
+    output.write(float4(clamp(result, 0.0f, 1.0f), 1.0f), id);
+}
 """#
 
 struct FilmParams {
@@ -301,11 +364,17 @@ struct FilmParams {
     var glow: SIMD4<Float>
 }
 
+struct GrainParams {
+    var shape: SIMD4<Float>
+    var job: SIMD4<UInt32>
+}
+
 private struct FilmPipelines {
     let device: MTLDevice
     let highlights: MTLComputePipelineState
     let blur: MTLComputePipelineState
     let film: MTLComputePipelineState
+    let grains: MTLComputePipelineState
 
     static var failure = ""
 
@@ -320,7 +389,8 @@ private struct FilmPipelines {
                 return try device.makeComputePipelineState(function: function)
             }
             return FilmPipelines(device: device, highlights: try pipeline("highlights"),
-                                 blur: try pipeline("blur"), film: try pipeline("film"))
+                                 blur: try pipeline("blur"), film: try pipeline("film"),
+                                 grains: try pipeline("grains"))
         } catch {
             failure = String(describing: error)
             return nil
@@ -347,14 +417,18 @@ final class FilmEngine {
     private lazy var context: CIContext? = commands.map { CIContext(mtlCommandQueue: $0) }
     private var ring: [Buffers] = []
     private var next = 0
+    private var lastOutput: MTLTexture?
+    private let capacity: Int
+
+    init(capacity: Int = 3) { self.capacity = capacity }
 
     private func buffers(width: Int, height: Int, device: MTLDevice) -> Buffers? {
         if let first = ring.first, first.input.width != width || first.input.height != height {
             ring = []
             next = 0
         }
-        if ring.count == 3 {
-            next = (next + 1) % 3
+        if ring.count == capacity {
+            next = (next + 1) % capacity
             return ring[next]
         }
         func texture(_ w: Int, _ h: Int, _ format: MTLPixelFormat) -> MTLTexture? {
@@ -375,6 +449,7 @@ final class FilmEngine {
     }
 
     func develop(_ image: CIImage, _ look: Look) -> CIImage {
+        lastOutput = nil
         let extent = image.extent
         let width = Int(extent.width)
         let height = Int(extent.height)
@@ -439,7 +514,55 @@ final class FilmEngine {
 
         guard command.status == .completed,
               let result = CIImage(mtlTexture: set.output, options: [.colorSpace: space]) else { return image }
+        lastOutput = set.output
         return result.transformed(by: CGAffineTransform(translationX: extent.minX, y: extent.minY))
+    }
+
+    /// PRO: throws silver grains of real size onto every pixel of every colour layer
+    /// and measures how much of it they cover. Slow on purpose.
+    func developPro(_ image: CIImage, _ look: Look, progress: (Int) -> Void) -> CIImage? {
+        var clean = look
+        clean.grain = 0
+        let toned = develop(image, clean)
+        guard let source = lastOutput, let pipes = FilmPipelines.shared,
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        if look.grain <= 0.01 { return toned }
+
+        let width = source.width
+        let height = source.height
+        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        d.usage = [.shaderRead, .shaderWrite]
+        guard let target = pipes.device.makeTexture(descriptor: d) else { return nil }
+
+        let crystals = filmCrystals[look.film.name] ?? 150
+        let radius = max(1.15 * (150 / crystals).squareRoot() * Float(max(width, height)) / 4032, 0.7)
+        let seed = UInt32.random(in: 1...UInt32.max)
+        let strip = 64
+        var row = 0
+        while row < height {
+            let count = min(strip, height - row)
+            guard let command = commands?.makeCommandBuffer(),
+                  let encoder = command.makeComputeCommandEncoder() else { return nil }
+            var params = GrainParams(
+                shape: SIMD4<Float>(radius, 0.8, min(0.16 * look.grain, 0.4), look.film.mono ? 1 : 0),
+                job: SIMD4<UInt32>(192, seed, UInt32(row), 0))
+            encoder.setComputePipelineState(pipes.grains)
+            encoder.setTexture(source, index: 0)
+            encoder.setTexture(target, index: 1)
+            encoder.setBytes(&params, length: MemoryLayout<GrainParams>.stride, index: 0)
+            let w = pipes.grains.threadExecutionWidth
+            let h = max(pipes.grains.maxTotalThreadsPerThreadgroup / w, 1)
+            encoder.dispatchThreads(MTLSize(width: width, height: count, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
+            encoder.endEncoding()
+            command.commit()
+            command.waitUntilCompleted()
+            guard command.status == .completed else { return nil }
+            row += count
+            progress(row * 100 / height)
+        }
+        guard let result = CIImage(mtlTexture: target, options: [.colorSpace: space]) else { return nil }
+        return result.transformed(by: CGAffineTransform(translationX: image.extent.minX, y: image.extent.minY))
     }
 }
 
@@ -507,58 +630,10 @@ func finish(_ input: CIImage, _ film: Film) -> CIImage {
     return image.cropped(to: extent)
 }
 
-/// PRO: draws every silver-halide crystal for every pixel and layer
-func simulateCrystals(_ pixels: inout [UInt8], width: Int, height: Int, crystals: Int, cell: Int, mono: Bool) {
-    let seed = UInt64.random(in: 1...UInt64.max / 2)
-    let bands = 48
-    pixels.withUnsafeMutableBufferPointer { raw in
-        guard let px = raw.baseAddress else { return }
-        DispatchQueue.concurrentPerform(iterations: bands) { band in
-            let first = band * height / bands
-            let last = (band + 1) * height / bands
-            for y in first..<last {
-                var x = 0
-                while x < width {
-                    let cx = UInt64(x / cell)
-                    let cy = UInt64(y / cell)
-                    var state: UInt64 = seed &+ cx &* 0x9E3779B97F4A7C15 &+ cy &* 0xC2B2AE3D27D4EB4F
-                    state = (state ^ (state >> 31)) | 1
-                    let base = (y * width + x) * 4
-                    var delta = 0
-                    for layer in 0..<3 {
-                        if !mono || layer == 0 {
-                            let value = Int(px[base + layer])
-                            let threshold = UInt64(value * 257)
-                            var developed = 0
-                            var bits: UInt64 = 0
-                            for n in 0..<crystals {
-                                if n % 4 == 0 {
-                                    state ^= state << 13
-                                    state ^= state >> 7
-                                    state ^= state << 17
-                                    bits = state
-                                }
-                                if (bits & 0xFFFF) < threshold { developed += 1 }
-                                bits >>= 16
-                            }
-                            delta = developed * 255 / crystals - value
-                        }
-                        for dx in 0..<cell where x + dx < width {
-                            let at = base + dx * 4 + layer
-                            px[at] = UInt8(min(max(Int(px[at]) + delta, 0), 255))
-                        }
-                    }
-                    x += cell
-                }
-            }
-        }
-    }
-}
-
 // MARK: - Camera
 
 enum Control: String, CaseIterable, Identifiable {
-    case zoom, ev, iso, shutter, focus, wb, grain, halation, bloom, contrast, saturation
+    case grain, halation, bloom, contrast, saturation, ev, iso, shutter, focus, wb, zoom
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -590,7 +665,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     private let photoContext = CIContext()
     private let videoContext = CIContext()
     private let videoEngine = FilmEngine()
-    private let photoEngine = FilmEngine()
+    private let photoEngine = FilmEngine(capacity: 1)
     private var device: AVCaptureDevice?
     private var latestFrame: CIImage?
     private var currentLook = Look()
@@ -881,6 +956,16 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         lock.unlock()
     }
 
+    func resetAll() {
+        grain = 1
+        halation = 1
+        bloom = 1
+        contrast = 1
+        saturation = 1
+        updateEffects()
+        auto()
+    }
+
     // MARK: shutter button
 
     func shutterPressed(delay: Int) {
@@ -1064,26 +1149,21 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
         let base = latest.1
         DispatchQueue.main.async {
             let usePro = self.pro
-            let amount = self.grain
-            if usePro { self.message = L("PRO: عم أحاكي كل بيكسل…", "PRO: simulating every pixel…") }
+            if usePro { self.message = L("PRO: عم أحمّض حبّة حبّة…", "PRO: developing grain by grain…") }
             DispatchQueue.global(qos: .userInitiated).async {
-                var look = base
-                if usePro { look.grain = 0 }
-                var result = self.photoEngine.develop(original, look)
+                let result: CIImage?
                 if usePro {
-                    let width = Int(result.extent.width)
-                    let height = Int(result.extent.height)
-                    var pixels = [UInt8](repeating: 0, count: width * height * 4)
-                    self.photoContext.render(result, toBitmap: &pixels, rowBytes: width * 4,
-                                             bounds: result.extent, format: .RGBA8, colorSpace: space)
-                    let density = filmCrystals[look.film.name] ?? 150
-                    let crystals = min(max(Int(density / max(amount * amount, 0.25)), 24), 400)
-                    if amount > 0.01 { simulateCrystals(&pixels, width: width, height: height, crystals: crystals,
-                                     cell: max(2, width / 1500), mono: look.film.mono) }
-                    result = CIImage(bitmapData: Data(pixels), bytesPerRow: width * 4,
-                                     size: CGSize(width: width, height: height), format: .RGBA8, colorSpace: space)
+                    result = self.photoEngine.developPro(original, base) { percent in
+                        DispatchQueue.main.async { self.message = "PRO \(percent)%" }
+                    }
+                } else {
+                    result = self.photoEngine.develop(original, base)
                 }
-                self.store(finish(result, look.film), space)
+                guard let developed = result else {
+                    self.done(L("وقف التحميض، خلّي التطبيق مفتوح", "Stopped, keep the app open"))
+                    return
+                }
+                self.store(finish(developed, base.film), space)
             }
         }
     }
@@ -1213,6 +1293,7 @@ struct Chip: View {
             Text(title)
                 .font(.footnote)
                 .lineLimit(1)
+                .fixedSize()
                 .foregroundColor(selected ? .black : settings.tint)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
@@ -1225,7 +1306,8 @@ struct Chip: View {
 struct CameraScreen: View {
     @EnvironmentObject var settings: Settings
     @StateObject private var camera = Camera()
-    @State private var control: Control = .zoom
+    @State private var control: Control = .grain
+    @State private var adjusting = false
     @State private var showLab = false
     @State private var showShelf = false
     @State private var showSettings = false
@@ -1256,13 +1338,12 @@ struct CameraScreen: View {
 
     // classic (0) and minimal (2)
     private var classic: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 10) {
             topBar
             preview.aspectRatio(camera.videoMode ? 9.0 / 16.0 : 3.0 / 4.0, contentMode: .fit)
                 .cornerRadius(CGFloat(settings.corner) / 2)
             Spacer(minLength: 0)
-            modeBar
-            if settings.layout == 0 { tools }
+            controls
             bottomBar
         }
     }
@@ -1273,41 +1354,61 @@ struct CameraScreen: View {
             VStack(spacing: 8) {
                 topBar.padding(.vertical, 6).background(settings.back.opacity(0.5))
                 Spacer()
-                VStack(spacing: 8) {
-                    modeBar
-                    tools
+                VStack(spacing: 10) {
+                    controls
                     bottomBar
                 }
-                .padding(.top, 8)
+                .padding(.top, 10)
                 .background(settings.back.opacity(0.55))
             }
         }
     }
 
-    private var tools: some View {
-        VStack(spacing: 8) {
-            filmStrip
-            controlTabs
-            slider.frame(minHeight: 34).padding(.horizontal)
+    /// zoom, then either the films or the adjustments, then the mode
+    private var controls: some View {
+        VStack(spacing: 10) {
+            if adjusting {
+                controlTabs
+                slider.frame(minHeight: 34).padding(.horizontal)
+            } else if settings.layout != 2 {
+                zoomRow
+                filmStrip
+            }
+            modeRow
         }
     }
 
     private var topBar: some View {
-        HStack(spacing: 16) {
-            Button { showSettings = true } label: { Image(systemName: "gearshape.fill") }
-            Button { camera.flash.toggle() } label: {
-                Image(systemName: camera.flash ? "bolt.fill" : "bolt.slash")
+        HStack(spacing: 0) {
+            topButton("gearshape") { showSettings = true }
+            topButton(camera.flash ? "bolt.fill" : "bolt.slash") { camera.flash.toggle() }
+            Text(title)
+                .font(.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .foregroundColor(camera.recording ? .red : settings.ink)
+                .frame(maxWidth: .infinity)
+            Button {
+                settings.timer = settings.timer == 0 ? 3 : (settings.timer == 3 ? 10 : 0)
+            } label: {
+                HStack(spacing: 2) {
+                    Image(systemName: "timer")
+                    if settings.timer > 0 { Text("\(settings.timer)").font(.caption2.bold()) }
+                }
+                .frame(width: 44, height: 36)
             }
-            Spacer()
-            Text(title).font(.headline).lineLimit(1).foregroundColor(camera.recording ? .red : settings.ink)
-            Spacer()
-            Button { settings.toggleFavorite(films[camera.filmIndex].name) } label: {
-                Image(systemName: settings.favorites.contains(films[camera.filmIndex].name) ? "star.fill" : "star")
+            topButton(settings.favorites.contains(films[camera.filmIndex].name) ? "star.fill" : "star") {
+                settings.toggleFavorite(films[camera.filmIndex].name)
             }
-            Button(L("تلقائي", "AUTO")) { camera.auto() }.font(.caption.bold())
         }
         .foregroundColor(settings.tint)
-        .padding(.horizontal)
+        .padding(.horizontal, 8)
+    }
+
+    private func topButton(_ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon).frame(width: 44, height: 36)
+        }
     }
 
     private var title: String {
@@ -1369,15 +1470,40 @@ struct CameraScreen: View {
             .onEnded { _ in pinchBase = nil }
     }
 
-    private var modeBar: some View {
-        HStack(spacing: 8) {
-            Chip(title: L("صورة", "Photo"), selected: !camera.videoMode) { camera.setMode(video: false) }
-            Chip(title: L("فيديو", "Video"), selected: camera.videoMode) { camera.setMode(video: true) }
-            Chip(title: "PRO", selected: camera.pro) { camera.pro.toggle() }
-            Spacer()
+    private var modeRow: some View {
+        HStack(spacing: 28) {
+            modeButton(L("فيديو", "Video"), camera.videoMode) { camera.setMode(video: true) }
+            modeButton(L("صورة", "Photo"), !camera.videoMode) { camera.setMode(video: false) }
+            if !camera.videoMode {
+                Button { camera.pro.toggle() } label: {
+                    Text("PRO")
+                        .font(.caption.bold())
+                        .foregroundColor(camera.pro ? .black : settings.tint)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(camera.pro ? settings.tint : Color.clear)
+                        .overlay(Capsule().stroke(settings.tint, lineWidth: 1))
+                        .clipShape(Capsule())
+                }
+            }
+        }
+    }
+
+    private func modeButton(_ name: String, _ active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(name)
+                .font(.subheadline.weight(active ? .bold : .regular))
+                .foregroundColor(active ? settings.tint : settings.ink.opacity(0.55))
+        }
+    }
+
+    private var zoomRow: some View {
+        HStack(spacing: 4) {
             ForEach(zoomPresets, id: \.self) { value in zoomButton(value) }
         }
-        .padding(.horizontal)
+        .padding(3)
+        .background(Color.white.opacity(0.07))
+        .clipShape(Capsule())
     }
 
     private var zoomPresets: [Double] { camera.front ? [1, 2] : [0.5, 1, 2, 3] }
@@ -1388,7 +1514,7 @@ struct CameraScreen: View {
             .font(.caption.bold())
             .foregroundColor(active ? .black : settings.ink)
             .frame(width: 32, height: 32)
-            .background(active ? settings.tint : Color.white.opacity(0.12))
+            .background(active ? settings.tint : Color.clear)
             .clipShape(Circle())
     }
 
@@ -1415,6 +1541,7 @@ struct CameraScreen: View {
     private var controlTabs: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
+                Chip(title: L("↺ تلقائي", "↺ Reset"), selected: false) { camera.resetAll() }
                 ForEach(Control.allCases) { item in
                     Chip(title: item.title, selected: control == item) { control = item }
                 }
@@ -1489,12 +1616,11 @@ struct CameraScreen: View {
     private var bottomBar: some View {
         HStack {
             sideButton("camera.on.rectangle", L("الكاميرات", "Cameras")) { showShelf = true }
-            sideButton("slider.horizontal.3", L("المعمل", "Lab")) { showLab = true }
+            sideButton(adjusting ? "xmark.circle" : "slider.horizontal.3",
+                       adjusting ? L("إغلاق", "Close") : L("ضبط", "Adjust")) { adjusting.toggle() }
             shutterButton
             sideButton("arrow.triangle.2.circlepath.camera", L("سيلفي", "Flip")) { camera.flip() }
-            sideButton("timer", settings.timer == 0 ? L("مؤقت", "Timer") : "\(settings.timer)s") {
-                settings.timer = settings.timer == 0 ? 3 : (settings.timer == 3 ? 10 : 0)
-            }
+            sideButton("wand.and.stars", L("المعمل", "Lab")) { showLab = true }
         }
         .padding(.bottom, 6)
     }
@@ -1530,34 +1656,51 @@ struct SettingsScreen: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
-            Form {
-                language
-                theme
-                look
-                shooting
-                video
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack {
+                    Text(L("الإعدادات", "Settings")).font(.largeTitle.bold()).foregroundColor(settings.ink)
+                    Spacer()
+                    Chip(title: L("تم", "Done"), selected: true) { dismiss() }
+                }
+                card(L("اللغة", "Language")) {
+                    choices([("العربية", true), ("English", false)], $settings.arabic)
+                }
+                card(L("ثيمات جاهزة", "Themes")) { themes }
+                card(L("الألوان والشكل", "Appearance")) { look }
+                card(L("التصوير", "Shooting")) { shooting }
+                card(L("الفيديو", "Video")) { video }
             }
-            .navigationTitle(L("الإعدادات", "Settings"))
-            .toolbar {
-                Button(L("تم", "Done")) { dismiss() }
-            }
+            .padding()
         }
+        .background(settings.back.ignoresSafeArea())
+        .tint(settings.tint)
         .environment(\.layoutDirection, settings.arabic ? .rightToLeft : .leftToRight)
+        .id(settings.arabic)
     }
 
-    private var language: some View {
-        Section(L("اللغة", "Language")) {
-            Picker(L("اللغة", "Language"), selection: $settings.arabic) {
-                Text("العربية").tag(true)
-                Text("English").tag(false)
-            }
-            .pickerStyle(.segmented)
+    private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.subheadline.bold()).foregroundColor(settings.tint)
+            VStack(alignment: .leading, spacing: 14) { content() }
+                .foregroundColor(settings.ink)
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.white.opacity(0.07))
+                .cornerRadius(14)
         }
     }
 
-    private var theme: some View {
-        Section(L("ثيمات جاهزة", "Themes")) {
+    private func choices<Value: Hashable>(_ options: [(String, Value)], _ value: Binding<Value>) -> some View {
+        HStack(spacing: 8) {
+            ForEach(options, id: \.1) { option in
+                Chip(title: option.0, selected: value.wrappedValue == option.1) { value.wrappedValue = option.1 }
+            }
+        }
+    }
+
+    private var themes: some View {
+        HStack(alignment: .top) {
             preset(L("ذهبي", "Gold"), "E8CF9A", "17130F", "FFFFFF")
             preset(L("أسود", "Black"), "FFFFFF", "000000", "FFFFFF")
             preset(L("كحلي", "Navy"), "7FB8FF", "0B1426", "FFFFFF")
@@ -1567,39 +1710,31 @@ struct SettingsScreen: View {
     }
 
     private func preset(_ name: String, _ accent: String, _ back: String, _ text: String) -> some View {
-        Button {
+        let selected = settings.accent == accent && settings.background == back
+        return Button {
             settings.accent = accent
             settings.background = back
             settings.text = text
         } label: {
-            HStack {
-                Circle().fill(color(accent)).frame(width: 22, height: 22)
-                Circle().fill(color(back)).frame(width: 22, height: 22).overlay(Circle().stroke(Color.gray))
-                Text(name)
-                Spacer()
-                if settings.accent == accent && settings.background == back {
-                    Image(systemName: "checkmark")
-                }
+            VStack(spacing: 6) {
+                Circle().fill(color(back)).frame(width: 40, height: 40)
+                    .overlay(Circle().fill(color(accent)).frame(width: 20, height: 20))
+                    .overlay(Circle().stroke(selected ? color(accent) : Color.gray.opacity(0.5), lineWidth: selected ? 3 : 1))
+                Text(name).font(.caption2).foregroundColor(settings.ink)
             }
+            .frame(maxWidth: .infinity)
         }
     }
 
-    private var look: some View {
-        Section(L("المظهر", "Appearance")) {
-            picker(L("لون الأزرار", "Accent"), $settings.accent)
-            picker(L("لون الخلفية", "Background"), $settings.background)
-            picker(L("لون الكتابة", "Text"), $settings.text)
-            picker(L("لون زر التصوير", "Shutter button"), $settings.shutterColor)
-            Picker(L("شكل الواجهة", "Layout"), selection: $settings.layout) {
-                Text(L("كلاسيك", "Classic")).tag(0)
-                Text(L("ملء الشاشة", "Full screen")).tag(1)
-                Text(L("بسيط", "Minimal")).tag(2)
-            }
-            VStack(alignment: .leading) {
-                Text(L("استدارة الأزرار", "Button roundness"))
-                Slider(value: $settings.corner, in: 0...20)
-            }
-        }
+    @ViewBuilder private var look: some View {
+        picker(L("لون الأزرار", "Accent"), $settings.accent)
+        picker(L("لون الخلفية", "Background"), $settings.background)
+        picker(L("لون الكتابة", "Text"), $settings.text)
+        picker(L("لون زر التصوير", "Shutter button"), $settings.shutterColor)
+        Text(L("شكل الواجهة", "Layout"))
+        choices([(L("كلاسيك", "Classic"), 0), (L("ملء الشاشة", "Full screen"), 1), (L("بسيط", "Minimal"), 2)], $settings.layout)
+        Text(L("استدارة الأزرار", "Button roundness"))
+        Slider(value: $settings.corner, in: 0...20)
     }
 
     private func picker(_ name: String, _ hex: Binding<String>) -> some View {
@@ -1607,32 +1742,20 @@ struct SettingsScreen: View {
         return ColorPicker(name, selection: binding, supportsOpacity: false)
     }
 
-    private var shooting: some View {
-        Section(L("التصوير", "Shooting")) {
-            Toggle(L("التصوير بأزرار الصوت", "Volume button shutter"), isOn: $settings.volumeShutter)
-            Toggle(L("خطوط الشبكة", "Grid"), isOn: $settings.grid)
-            Toggle(L("السيلفي مثل المراية", "Mirror selfie"), isOn: $settings.mirror)
-            Toggle(L("اهتزاز عند التصوير", "Haptics"), isOn: $settings.haptics)
-            Picker(L("المؤقت", "Timer"), selection: $settings.timer) {
-                Text(L("بدون", "Off")).tag(0)
-                Text("3s").tag(3)
-                Text("10s").tag(10)
-            }
-        }
+    @ViewBuilder private var shooting: some View {
+        Toggle(L("التصوير بأزرار الصوت", "Volume button shutter"), isOn: $settings.volumeShutter)
+        Toggle(L("خطوط الشبكة", "Grid"), isOn: $settings.grid)
+        Toggle(L("السيلفي مثل المراية", "Mirror selfie"), isOn: $settings.mirror)
+        Toggle(L("اهتزاز عند التصوير", "Haptics"), isOn: $settings.haptics)
+        Text(L("المؤقت", "Timer"))
+        choices([(L("بدون", "Off"), 0), ("3s", 3), ("10s", 10)], $settings.timer)
     }
 
-    private var video: some View {
-        Section(L("الفيديو", "Video")) {
-            Picker(L("الدقة", "Resolution"), selection: $settings.use4K) {
-                Text("4K").tag(true)
-                Text("1080p").tag(false)
-            }
-            Picker(L("الإطارات", "Frame rate"), selection: $settings.fps) {
-                Text("24").tag(24)
-                Text("30").tag(30)
-                Text("60").tag(60)
-            }
-        }
+    @ViewBuilder private var video: some View {
+        Text(L("الدقة", "Resolution"))
+        choices([("4K", true), ("1080p", false)], $settings.use4K)
+        Text(L("الإطارات", "Frame rate"))
+        choices([("24", 24), ("30", 30), ("60", 60)], $settings.fps)
     }
 }
 
