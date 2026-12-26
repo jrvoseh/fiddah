@@ -1,0 +1,26 @@
+name: Fidda
+options:
+  bundleIdPrefix: com.fidda
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  Fidda:
+    type: application
+    platform: iOS
+    sources:
+      - App.swift
+      - path: index.html
+        buildPhase: resources
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: فضّة
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSCameraUsageDescription: لتصوير الصور والفيديو
+        NSMicrophoneUsageDescription: لتسجيل صوت الفيديو
+        NSPhotoLibraryAddUsageDescription: لحفظ صورك
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.fidda.app
+        TARGETED_DEVICE_FAMILY: "1"

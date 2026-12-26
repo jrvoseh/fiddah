@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>فضّة: كاميرا فيلم</title>
+<meta name="claude:search" content="Film emulation camera and darkroom that runs in the browser. Take or import a photo, pick a film stock, adjust exposure, grain and halation, inspect the grain, then export JPEG or 32-bit TIFF.">
+<style>
+:root{color-scheme:dark;--a:#e8cf9a}
+body{margin:0 auto;max-width:560px;padding:14px;background:#17130f;color:#efe7d8;font:15px system-ui,sans-serif}
+button,select,.btn{font:inherit;background:#2c251e;color:inherit;border:1px solid #453a2e;border-radius:12px;padding:10px 12px}
+.on,.main{background:var(--a);color:#1c150c}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.row>*{flex:1;text-align:center}
+input[type=range]{direction:ltr;width:100%;accent-color:var(--a)}
+input[type=file]{display:none}
+canvas,img{max-width:100%;display:block;margin:auto;border-radius:8px}
+label.s{display:block;margin:8px 0}
+small{color:#a99c88}
+@media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<h2 style="margin:4px 0;color:var(--a)">فضّة</h2>
+<small>محاكاة فيلم تعمل على جهازك، صورك ما بتنرفع لأي مكان</small>
+<div class="row">
+<label class="btn main">صوّر<input id="cam" type="file" accept="image/*" capture="environment"></label>
+<label class="btn">استورد صورة<input id="imp" type="file" accept="image/*,.dng"></label>
+</div>
+<div class="row" id="stocks"></div>
+<canvas id="c" width="3" height="2" style="background:#0c0a08;width:100%"></canvas>
+<div id="status" style="text-align:center;margin:6px"><small>صوّر أو استورد صورة للبدء</small></div>
+<label class="s">تعريض الفيلم <b id="vev"></b><input id="ev" type="range" min="-3" max="2" step="0.25" value="0"></label>
+<label class="s">رفع السكانر (lift) <b id="vlift"></b><input id="lift" type="range" min="0" max="3" step="0.25" value="0"></label>
+<label class="s">الحبيبات <b id="vgr"></b><input id="gr" type="range" min="0" max="2" step="0.1" value="1"></label>
+<label class="s">الهالة حول الأضواء <b id="vhal"></b><input id="hal" type="range" min="0" max="2" step="0.1" value="1"></label>
+<details><summary>تحكم متقدم</summary>
+<label class="s">التباين <b id="vcon"></b><input id="con" type="range" min="0.6" max="1.5" step="0.05" value="1"></label>
+<label class="s">التشبّع <b id="vsat"></b><input id="sat" type="range" min="0" max="1.8" step="0.05" value="1"></label>
+<label class="s">الإضاءات العالية <b id="vhi"></b><input id="hi" type="range" min="-1.5" max="1.5" step="0.1" value="0"></label>
+<label class="s">الظلال <b id="vsh"></b><input id="sh" type="range" min="-1.5" max="1.5" step="0.1" value="0"></label>
+<label class="s">حرارة اللون <b id="vtemp"></b><input id="temp" type="range" min="-1" max="1" step="0.05" value="0"></label>
+<label class="s">أخضر ↔ ماجنتا <b id="vmg"></b><input id="mg" type="range" min="-1" max="1" step="0.05" value="0"></label>
+<label class="s">حجم الحبيبة <b id="vgsz"></b><input id="gsz" type="range" min="0.5" max="3" step="0.1" value="1"></label>
+<label class="s">تعتيم الأطراف <b id="vvig"></b><input id="vig" type="range" min="0" max="0.8" step="0.05" value="0"></label>
+<div class="row"><button id="psave">احفظ وصفتي</button><button id="pload">طبّق وصفتي</button><button id="reset">تصفير</button></div></details>
+<div class="row" id="presets"></div>
+<div class="row">
+<button id="orig">اضغط مطوّلاً للأصل</button>
+<button id="again">تحميض نسخة جديدة</button>
+<select id="res"><option value="1600">سريع 1600px</option><option value="2400" selected>عادي 2400px</option><option value="4032">عالي 4032px</option></select>
+</div>
+<div class="row">
+<button id="jpg" class="main">حفظ JPEG</button>
+<button id="tif">TIFF ‏32-bit</button>
+<button id="raw">الملف الأصلي</button>
+</div>
+<div id="out"></div>
+<h3>الفيديو</h3>
+<small>بيطبّق الفيلم والإعدادات اللي فوق على الفيديو. المعالجة بالوقت الحقيقي، خلي الشاشة مفتوحة.</small>
+<div class="row"><label class="btn main">صوّر فيديو<input id="vcam" type="file" accept="video/*" capture="environment"></label><label class="btn">استورد فيديو<input id="vimp" type="file" accept="video/*"></label></div>
+<div class="row"><select id="vres"><option value="960">خفيف 960px</option><option value="1280" selected>متوازن 1280px</option><option value="1920">عالي 1920px</option></select><select id="fps"><option value="24" selected>24 إطار</option><option value="30">30 إطار</option></select></div>
+<div class="row"><button id="vgo" class="main">معالجة وتسجيل</button><button id="vstop">إيقاف</button><button id="vsave">حفظ الفيديو</button></div>
+<video id="vid" playsinline preload="auto" style="width:100%;display:none"></video>
+<video id="vout" playsinline controls style="width:100%;display:none"></video>
+<h3>مجهر الحبيبات</h3>
+<small>المس أي نقطة في الصورة (رسم توضيحي لطبقات الفيلم)</small>
+<canvas id="mic" width="600" height="360" style="width:100%;background:#0b0908;margin-top:8px"></canvas>
+<h3>طاولة الضوء</h3>
+<div class="row"><button id="keep">احفظ اللقطة على الطاولة</button></div>
+<div id="table" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px"></div>
+<script>
+const $=i=>document.getElementById(i);
+const KEYS=['ev','lift','gr','hal','con','sat','hi','sh','temp','mg','gsz','vig'];
+// wb, halation, saturation, shadow tint, mode(0 color,1 bw,2 redscale), grains per cell
+const F=(n,o)=>Object.assign({n,wb:[1,1,1],hal:.15,sat:1,con:1,tint:[0,0,0],htint:[0,0,0],hs:[1,1,1],mode:0,N:220},o);
+const STOCKS=[
+ F('Provia قياسي',{sat:1.08,con:1.05}),
+ F('Velvia حيوي',{sat:1.38,con:1.22,hs:[1.08,1.1,1.12],tint:[.008,-.006,.012],N:300}),
+ F('Astia ناعم',{sat:1.1,con:.9,hs:[.94,1.04,1.06],htint:[.012,0,-.004]}),
+ F('Classic Chrome',{sat:.74,con:1.12,hs:[.88,.9,.82],tint:[-.01,.008,.012],htint:[.008,.003,-.014]}),
+ F('Classic Neg',{sat:.92,con:1.2,hs:[1.08,.78,.95],tint:[-.018,.016,.018],htint:[.026,0,-.014],N:120}),
+ F('Eterna سينمائي',{sat:.72,con:.8,tint:[-.006,.006,.016],N:200}),
+ F('Acros أبيض وأسود',{mode:1,con:1.12,N:240}),
+ F('عمّان 640T',{wb:[1.22,1,.74],hal:.55,sat:1.05,tint:[0,.01,.025],N:150}),
+ F('بترا الأزرق',{wb:[.9,1,1.2],hal:.9,sat:1.15,tint:[-.015,.005,.06],N:120}),
+ F('بازلت B&W',{mode:1,hal:.35,N:80}),
+ F('رم الأحمر',{mode:2,hal:.45,sat:1.1,tint:[.02,0,-.01],N:100})];
+let stock=0,file=null,bmp=null,seed=Math.random()*100;
+const cv=$('c'),gl=cv.getContext('webgl2',{preserveDrawingBuffer:true,antialias:false});
+const say=t=>{$('status').textContent=t};
+const VS=`#version 300 es
+uniform float flip;out vec2 uv;
+void main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);uv=p;if(flip>0.)uv.y=1.-uv.y;gl_Position=vec4(p*2.-1.,0,1);}`;
+const HEAD=`#version 300 es
+precision highp float;in vec2 uv;out vec4 o;uniform sampler2D img,halo;
+vec3 lin(vec3 c){return mix(c/12.92,pow((c+.055)/1.055,vec3(2.4)),step(.04045,c));}
+`;
+const BRIGHT=HEAD+`void main(){vec3 l=lin(texture(img,uv).rgb);float y=max(l.r,max(l.g,l.b));o=vec4(vec3(smoothstep(.6,1.,y)),1);}`;
+const BLUR=HEAD+`uniform vec2 d;void main(){float s=0.,w=0.;for(int i=-8;i<=8;i++){float g=exp(-float(i*i)/24.);s+=g*texture(img,uv+d*float(i)).r;w+=g;}o=vec4(vec3(s/w),1);}`;
+const DEV=HEAD+`uniform vec3 wb,tint;uniform vec2 size;uniform float ev,lift,grain,hal,sat,con,hi,sh,vig,temp,mg,N,cell,seed;uniform vec3 htint,hs;uniform int mode;
+float h(vec2 p,float k){vec3 q=fract(vec3(p.xyx)*.1031+k*.013);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
+float g1(vec2 p,float k){vec2 i=floor(p),f=fract(p);
+ float a=h(i,k),b=h(i+vec2(1,0),k),c=h(i+vec2(0,1),k),d=h(i+1.,k);
+ vec2 u=f*f*(3.-2.*f);float v=mix(mix(a,b,u.x),mix(c,d,u.x),u.y);
+ vec2 w=(1.-u)*(1.-u)+u*u;return (v-.5)*3.46/sqrt(w.x*w.y);}
+// Characteristic curve: fraction of crystals developed vs exposure in stops
+float dev(float H,float k){
+ float x=log2(max(H,1e-5)/.18);
+ float p=1./(1.+exp(-1.1*(x-.15)));
+ vec2 q=uv*size/cell;
+ float n=.68*g1(q,seed+k)+.45*g1(q*1.9+7.,seed+k+31.)+.3*g1(q*.55+13.,seed+k+57.);
+ p=clamp(p+grain*sqrt(p*(1.-p)/N)*n,.0015,.999);
+ // scan: invert the negative back to exposure, apply scanner lift, print
+ float s=log(p/(1.-p))/1.1+.15+lift;
+ s+=hi*smoothstep(0.,2.5,s)+sh*(1.-smoothstep(-3.,0.,s));
+ float z=.15+(1.-con)*.16;
+ return 1./(1.+exp(-1.1*con*(s-z)));}
+void main(){
+ vec3 H=lin(texture(img,uv).rgb)*wb*vec3(1.+.25*temp,1.-.18*mg,1.-.25*temp);
+ // slight cross-talk between the three emulsion layers
+ H=mat3(.94,.03,.01, .05,.94,.05, .01,.03,.94)*H;
+ H+=texture(halo,uv).r*hal*vec3(1.,.22,.06);
+ H*=exp2(ev);
+ vec3 c;
+ if(mode==1){c=vec3(dev(dot(H,vec3(.28,.45,.27)),1.));}
+ else{
+  if(mode==2)H=vec3(dot(H,vec3(.95,.35,0.)),H.g*.55+H.r*.04,H.b*.14+H.g*.03);
+  c=vec3(dev(H.r,1.),dev(H.g,2.),dev(H.b,3.));
+  float y=dot(c,vec3(.3,.59,.11));vec3 d=c-y;
+  vec3 w=max(d,0.);w/=max(w.r+w.g+w.b,1e-4);
+  c=clamp(y+d*sat*dot(w,hs),0.,1.);}
+ c+=tint*(1.-c)*(1.-c)+htint*c*c*(1.5-c);
+ vec2 r=uv-.5;c*=1.-vig*smoothstep(.15,.6,dot(r,r)*1.4);
+ o=vec4(clamp(c,0.,1.),1);}`;
+function prog(fs){const p=gl.createProgram();for(const[t,s]of[[gl.VERTEX_SHADER,VS],[gl.FRAGMENT_SHADER,fs]]){const x=gl.createShader(t);gl.shaderSource(x,s);gl.compileShader(x);if(!gl.getShaderParameter(x,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(x));gl.attachShader(p,x)}gl.linkProgram(p);return p}
+let P,src,halo,tmp,W=0,H=0;
+function tex(w,h,data,fmt){const t=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,t);
+ for(const[k,v]of[[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v);
+ if(data)gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,data);
+ else gl.texImage2D(gl.TEXTURE_2D,0,fmt||gl.RGBA8,w,h,0,gl.RGBA,fmt?gl.FLOAT:gl.UNSIGNED_BYTE,null);
+ const f=gl.createFramebuffer();if(!data){gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0)}
+ return{t,f,w,h}}
+const free=x=>{if(x){gl.deleteTexture(x.t);gl.deleteFramebuffer(x.f)}};
+function draw(p,target,input,uni,flip){
+ gl.useProgram(p);gl.bindFramebuffer(gl.FRAMEBUFFER,target?target.f:null);
+ gl.viewport(0,0,target?target.w:W,target?target.h:H);
+ const L=n=>gl.getUniformLocation(p,n);
+ gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,uni.halo?uni.halo.t:null);gl.uniform1i(L('halo'),1);
+ gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,input.t);gl.uniform1i(L('img'),0);
+ gl.uniform1f(L('flip'),flip?1:0);
+ for(const[n,v]of Object.entries(uni)){if(n==='halo')continue;if(n==='mode')gl.uniform1i(L(n),v);else if(Array.isArray(v))gl['uniform'+v.length+'fv'](L(n),v);else gl.uniform1f(L(n),v)}
+ gl.drawArrays(gl.TRIANGLES,0,3)}
+async function decode(f){
+ try{return await createImageBitmap(f,{imageOrientation:'from-image'})}catch(e){
+  const u=URL.createObjectURL(f),i=new Image();i.src=u;await i.decode();return i}}
+async function load(f){
+ say('جاري القراءة…');
+ let note='';
+ try{bmp=await decode(f)}catch(e){
+  try{bmp=await decode(await preview(f));note='انقرأت معاينة الـ RAW مش بياناته الخام'}catch(e2){say('ما قدرت أقرأ هالملف. جرّب JPEG أو HEIC.');return}}
+ file=f;prepare();if(note)setTimeout(()=>say(note),100)}
+async function preview(f){
+ const a=new Uint8Array(await f.arrayBuffer()),at=[];
+ for(let i=0;i<a.length-3;i++)if(a[i]===255&&a[i+1]===216&&a[i+2]===255)at.push(i);
+ let best=null,area=0;
+ for(const i of at.slice(0,30)){const b=new Blob([a.subarray(i)],{type:'image/jpeg'});
+  try{const m=await decode(b);if(m.width*m.height>area){area=m.width*m.height;best=b}}catch(e){}}
+ if(!best)throw Error('no preview');return best}
+function prepare(){
+ if(!bmp)return;
+ const max=Math.min(+$('res').value,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+ const k=Math.min(1,max/Math.max(bmp.width,bmp.height));
+ W=Math.round(bmp.width*k);H=Math.round(bmp.height*k);
+ const t=document.createElement('canvas');t.width=W;t.height=H;t.getContext('2d').drawImage(bmp,0,0,W,H);
+ free(src);src=tex(0,0,t);cv.width=W;cv.height=H;
+ const hw=Math.max(1,Math.round(W/6)),hh=Math.max(1,Math.round(H/6));
+ free(halo);free(tmp);halo=tex(hw,hh);tmp=tex(hw,hh);
+ draw(P[0],halo,src,{});
+ for(const r of[1.4,.7]){const step=Math.max(hw,hh)/400*r;
+  draw(P[1],tmp,halo,{d:[step/hw,0]});draw(P[1],halo,tmp,{d:[0,step/hh]})}
+ render()}
+const v=i=>+$(i).value;
+function params(){const s=STOCKS[stock];return{halo,wb:s.wb,tint:s.tint,htint:s.htint,hs:s.hs,size:[W,H],ev:v('ev'),lift:v('lift'),grain:v('gr'),hal:v('hal')*s.hal,sat:s.sat*v('sat'),con:s.con*v('con'),hi:v('hi'),sh:v('sh'),vig:v('vig'),temp:v('temp'),mg:v('mg'),N:s.N,mode:s.mode,cell:Math.max(1,Math.max(W,H)/1800*v('gsz')),seed}}
+let queued=false,showOrig=false;
+function render(){
+ for(const i of KEYS)$('v'+i).textContent=$(i).value;
+ if(!src||queued)return;queued=true;
+ requestAnimationFrame(()=>{queued=false;const t=performance.now();
+  const u=params();if(showOrig)Object.assign(u,{wb:[1,1,1],tint:[0,0,0],htint:[0,0,0],hs:[1,1,1],ev:0,lift:0,grain:0,hal:0,sat:1,con:1,hi:0,sh:0,vig:0,temp:0,mg:0,mode:0});
+  draw(P[2],null,src,u,true);gl.finish();
+  say(`${W}×${H}، التحميض ${((performance.now()-t)/1000).toFixed(2)} ثانية`)})}
+function chips(){$('stocks').replaceChildren(...STOCKS.map((s,i)=>{const b=document.createElement('button');b.textContent=s.n;b.className=i===stock?'on':'';b.onclick=()=>{stock=i;chips();render()};return b}))}
+for(const[n,e]of[['طبيعي',0],['1- مع رفع',1],['2- مع رفع',2],['3- مع رفع',3]]){const b=document.createElement('button');b.textContent=n;b.onclick=()=>{$('ev').value=-e;$('lift').value=e;render()};$('presets').append(b)}
+async function save(blob,name){
+ let d=null;try{d=window.claude?await window.claude.use('downloads'):null}catch(e){}
+ if(d){try{await d.save({filename:name,data:blob});say('تم الحفظ')}catch(e){say(e.code==='declined'?'أُلغي الحفظ':'ما زبط الحفظ هون ('+e.code+')')}return}
+ if(!window.claude){const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();return}
+ if(blob.type==='image/jpeg'){const i=new Image();i.src=URL.createObjectURL(blob);$('out').replaceChildren(i);say('اضغط مطوّلاً على الصورة تحت واحفظها')}else say('الحفظ غير متاح هون')}
+function tiff(){
+ if(!gl.getExtension('EXT_color_buffer_float'))return null;
+ const t=tex(W,H,null,gl.RGBA32F);draw(P[2],t,src,params());
+ const px=new Float32Array(W*H*4);gl.readPixels(0,0,W,H,gl.RGBA,gl.FLOAT,px);free(t);
+ const rgb=new Float32Array(W*H*3);for(let i=0,j=0;i<px.length;i+=4){rgb[j++]=px[i];rgb[j++]=px[i+1];rgb[j++]=px[i+2]}
+ const n=11,extra=8+2+n*12+4,off=extra+12,b=new ArrayBuffer(off),d=new DataView(b);
+ d.setUint16(0,0x4949,true);d.setUint16(2,42,true);d.setUint32(4,8,true);d.setUint16(8,n,true);
+ const tags=[[256,4,1,W],[257,4,1,H],[258,3,3,extra],[259,3,1,1],[262,3,1,2],[273,4,1,off],[277,3,1,3],[278,4,1,H],[279,4,1,rgb.byteLength],[284,3,1,1],[339,3,3,extra+6]];
+ tags.forEach(([id,ty,c,v],i)=>{const p=10+i*12;d.setUint16(p,id,true);d.setUint16(p+2,ty,true);d.setUint32(p+4,c,true);if(ty===3&&c===1)d.setUint16(p+8,v,true);else d.setUint32(p+8,v,true)});
+ for(let i=0;i<3;i++){d.setUint16(extra+i*2,32,true);d.setUint16(extra+6+i*2,3,true)}
+ return new Blob([b,rgb],{type:'image/tiff'})}
+const need=()=>{if(!src||!bmp){say('اختار صورة أولاً');return true}return false};
+$('jpg').onclick=()=>{if(need())return;draw(P[2],null,src,params(),true);cv.toBlob(b=>save(b,'fidda.jpg'),'image/jpeg',.94)};
+$('tif').onclick=()=>{if(need())return;say('جاري تجهيز TIFF…');setTimeout(()=>{const b=tiff();b?save(b,'fidda.tif'):say('جهازك ما بدعم تصدير 32-bit')},30)};
+$('raw').onclick=()=>{if(need())return;const e=(file.name.split('.').pop()||'jpg').toLowerCase();
+ if(!['jpg','jpeg','png','webp','tif','tiff'].includes(e)){say('صيغة .'+e+' ما بتنحفظ من هون، الأصل موجود عندك بالصور');return}save(file,'original.'+e)};
+$('again').onclick=()=>{seed=Math.random()*100;render()};
+const hold=v=>{showOrig=v;render()};
+$('orig').onpointerdown=()=>hold(true);for(const e of['onpointerup','onpointerleave','onpointercancel'])$('orig')[e]=()=>showOrig&&hold(false);
+for(const i of KEYS)$(i).oninput=render;
+$('res').onchange=prepare;
+for(const i of['cam','imp'])$(i).onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)load(f)};
+cv.onclick=e=>{if(!src)return;const r=cv.getBoundingClientRect();
+ const x=Math.min(W-1,Math.floor((e.clientX-r.left)/r.width*W)),y=Math.min(H-1,Math.floor((e.clientY-r.top)/r.height*H));
+ draw(P[2],null,src,params(),true);const p=new Uint8Array(4);gl.readPixels(x,H-1-y,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+ const m=$('mic').getContext('2d');m.clearRect(0,0,600,360);
+ const bw=STOCKS[stock].mode===1,cols=bw?['#ddd']:['#e2483d','#4fc15a','#3d62e0'];
+ cols.forEach((col,l)=>{const frac=p[l]/255,h=360/cols.length;
+  for(let i=0;i<420/cols.length;i++){m.beginPath();m.ellipse(Math.random()*600,l*h+8+Math.random()*(h-16),4+Math.random()*9,3+Math.random()*6,Math.random()*3,0,7);
+   m.globalAlpha=Math.random()<frac?.95:.13;m.fillStyle=col;m.fill()}
+  m.globalAlpha=1;m.fillStyle='#fff';m.font='20px system-ui';m.direction='ltr';m.textAlign='left';m.fillText(Math.round(frac*100)+'%',8,l*h+24)})};
+// light table
+let mem=[];
+const db=new Promise(res=>{try{const r=indexedDB.open('fidda',1);r.onupgradeneeded=()=>r.result.createObjectStore('f',{keyPath:'id'});r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch(e){res(null)}});
+async function store(op,v){const d=await db;if(!d)return null;return new Promise(res=>{try{const r=d.transaction('f','readwrite').objectStore('f')[op](v);r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch(e){res(null)}})}
+function table(){$('table').replaceChildren(...mem.map(f=>{const d=document.createElement('div'),i=new Image(),x=document.createElement('button');i.src=f.thumb;x.textContent='حذف';x.style.cssText='width:100%;padding:4px;margin-top:4px';
+ i.onclick=async()=>{stock=f.stock;seed=f.seed;for(const k in f.s)$(k).value=f.s[k];chips();await load(f.blob);scrollTo({top:0})};
+ x.onclick=()=>{mem=mem.filter(m=>m!==f);store('delete',f.id);table()};d.append(i,x);return d}))}
+$('keep').onclick=()=>{if(need())return;draw(P[2],null,src,params(),true);
+ const t=document.createElement('canvas'),k=240/Math.max(W,H);t.width=W*k;t.height=H*k;t.getContext('2d').drawImage(cv,0,0,t.width,t.height);
+ const f={id:Date.now(),blob:file,thumb:t.toDataURL('image/jpeg',.8),stock,seed,s:settings()};
+ mem.unshift(f);store('put',f);table();say('انحفظت على الطاولة')};
+store('getAll').then(a=>{if(a){mem=a.reverse();table()}});
+
+const settings=()=>Object.fromEntries(KEYS.map(k=>[k,$(k).value]));
+const DEF=settings();
+const apply=o=>{for(const k in o)$(k).value=o[k];render()};
+$('reset').onclick=()=>apply(DEF);
+let mine=null;
+$('psave').onclick=()=>{mine={stock,s:settings()};try{localStorage.setItem('fidda-recipe',JSON.stringify(mine))}catch(e){}say('انحفظت وصفتك')};
+$('pload').onclick=()=>{let r=mine;try{r=JSON.parse(localStorage.getItem('fidda-recipe'))||r}catch(e){}if(!r){say('ما في وصفة محفوظة');return}stock=r.stock;chips();apply(r.s)};
+// video
+const vid=$('vid');let rec=null,out=null,outType='',busy=false,ac=null,adest=null;
+for(const i of['vcam','vimp'])$(i).onchange=e=>{const f=e.target.files[0];e.target.value='';if(!f||busy)return;
+ vid.src=URL.createObjectURL(f);vid.style.display='block';vid.controls=true;out=null;$('vout').style.display='none';say('الفيديو جاهز، اضغط "معالجة وتسجيل"')};
+async function process(){
+ if(busy)return;if(!vid.videoWidth){say('اختار فيديو أولاً');return}
+ if(!window.MediaRecorder||!cv.captureStream){say('متصفحك ما بدعم تسجيل الفيديو، افتحه بسفاري');return}
+ busy=true;
+ try{if(!ac){ac=new AudioContext();adest=ac.createMediaStreamDestination();const n=ac.createMediaElementSource(vid);n.connect(adest);n.connect(ac.destination)}ac.resume()}catch(e){}
+ const k=Math.min(1,+$('vres').value/Math.max(vid.videoWidth,vid.videoHeight));
+ W=Math.round(vid.videoWidth*k/2)*2;H=Math.round(vid.videoHeight*k/2)*2;cv.width=W;cv.height=H;bmp=null;
+ free(src);src=tex(0,0,cv);
+ const hw=Math.round(W/8),hh=Math.round(H/8);free(halo);free(tmp);halo=tex(hw,hh);tmp=tex(hw,hh);
+ const frame=()=>{gl.bindTexture(gl.TEXTURE_2D,src.t);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,vid);
+  draw(P[0],halo,src,{});const st=Math.max(hw,hh)/400;draw(P[1],tmp,halo,{d:[st/hw,0]});draw(P[1],halo,tmp,{d:[0,st/hh]});
+  seed=(seed+7.31)%100;draw(P[2],null,src,params(),true)};
+ vid.controls=false;vid.loop=false;
+ try{vid.currentTime=0;await vid.play();frame()}catch(e){busy=false;say('ما قدرت أشغّل هالفيديو');return}
+ const fps=+$('fps').value,stream=cv.captureStream(fps);
+ if(adest)for(const t of adest.stream.getAudioTracks())stream.addTrack(t);
+ outType=['video/mp4','video/webm;codecs=vp9','video/webm'].find(t=>MediaRecorder.isTypeSupported(t))||'';
+ const parts=[];rec=new MediaRecorder(stream,{mimeType:outType||undefined,videoBitsPerSecond:W*H*fps*.25});
+ rec.ondataavailable=e=>e.data.size&&parts.push(e.data);
+ rec.onstop=()=>{busy=false;vid.pause();vid.controls=true;out=new Blob(parts,{type:rec.mimeType});const o=$('vout');o.src=URL.createObjectURL(out);o.style.display='block';say('خلص الفيديو، شوفه تحت واحفظه')};
+ rec.start(1000);let last=0;
+ const loop=t=>{if(rec.state!=='recording')return;if(vid.ended){rec.stop();return}
+  if(t-last>=1000/fps-4){last=t;frame();say(`تسجيل ${Math.round(vid.currentTime/vid.duration*100)||0}%`)}requestAnimationFrame(loop)};
+ requestAnimationFrame(loop)}
+$('vgo').onclick=process;
+$('vstop').onclick=()=>rec&&rec.state==='recording'&&rec.stop();
+$('vsave').onclick=()=>{if(!out){say('لسا ما في فيديو معالج');return}save(out,out.type.includes('mp4')?'fidda.mp4':'fidda.webm')};
+chips();render();
+if(!gl)say('متصفحك ما بدعم WebGL2');else{try{P=[prog(BRIGHT),prog(BLUR),prog(DEV)]}catch(e){say('خطأ بمعالج الرسوميات: '+e.message)}}
+</script>
+</body>
+</html>
