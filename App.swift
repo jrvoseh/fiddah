@@ -5,6 +5,7 @@ import AVKit
 import MetalKit
 import CoreImage
 import Photos
+import ImageIO
 
 @main
 struct FiddaApp: App {
@@ -29,7 +30,7 @@ let filmArabic: [String: String] = [
     "Petra Blue": "بترا الأزرق", "Wadi Red": "رم الأحمر", "Golden 200": "ذهبي 200",
     "Portrait 400": "بورتريه 400", "Street 400": "شارع 400", "CCD 2003": "ديجيتال 2003",
     "D Classic": "ديجيتال كلاسيك", "Cyber Shot": "سايبر", "Pocket Flash": "فلاش الجيب",
-    "Super 8": "سوبر 8", "8mm Mono": "8 ملم أبيض وأسود", "VHS 90s": "فيديو التسعينات",
+    "Super 8": "سوبر 8", "Ruby 2009": "الحمرا 2009", "8mm Mono": "8 ملم أبيض وأسود", "VHS 90s": "فيديو التسعينات",
     "DV Cam": "كاميرا DV", "Instant": "فوري", "Instant Cool": "فوري بارد", "Toy Cam": "كاميرا لعبة",
     "Teal Orange": "تركواز وبرتقالي", "Noir": "نوار", "Bleach": "باهت سينمائي", "Neon Night": "ليل النيون"
 ]
@@ -74,6 +75,7 @@ final class Settings: ObservableObject {
     @Published var timer: Int = stored("timer", 0) { didSet { keep(timer, "timer") } }
     @Published var use4K: Bool = stored("use4K", true) { didSet { keep(use4K, "use4K") } }
     @Published var fps: Int = stored("fps", 30) { didSet { keep(fps, "fps") } }
+    @Published var album: String = stored("album", "") { didSet { keep(album, "album") } }
     @Published var favorites: [String] = stored("favorites", [String]()) { didSet { keep(favorites, "favorites") } }
 
     var tint: Color { color(accent) }
@@ -126,6 +128,7 @@ let films: [Film] = [
     Film(name: "Portrait 400", sat: 0.95, con: 0.88, htint: [0.015, 0.004, -0.008], hs: [0.92, 1, 1], fade: 0.03),
     Film(name: "Street 400", con: 1.3, mono: true, vignette: 0.8),
 
+    Film(name: "Ruby 2009", wb: [1.0, 0.77, 0.54], sat: 1.06, con: 0.8, tint: [0.02, 0.012, 0.004], htint: [0.085, -0.04, -0.11], halation: 0.3, group: "ديجيتال قديم", vignette: 0.9, soft: 0.5),
     Film(name: "CCD 2003", sat: 1.18, con: 1.15, tint: [-0.01, 0, 0.02], halation: 0.6, group: "ديجيتال قديم", soft: 0.6, shift: 0.5, stamp: true),
     Film(name: "D Classic", wb: [1.05, 1, 0.95], sat: 1.05, con: 1.1, group: "ديجيتال قديم", vignette: 0.6, soft: 0.4, stamp: true),
     Film(name: "Cyber Shot", wb: [0.93, 1, 1.1], sat: 1.25, con: 1.12, halation: 0.8, group: "ديجيتال قديم", soft: 0.8),
@@ -159,7 +162,7 @@ struct Look {
 let filmCrystals: [String: Float] = [
     "Provia": 220, "Velvia": 300, "Astia": 220, "Classic Chrome": 220, "Classic Neg": 120, "Eterna": 200,
     "Acros": 240, "Amman 640T": 150, "Petra Blue": 120, "Wadi Red": 100, "Golden 200": 130,
-    "Portrait 400": 180, "Street 400": 90, "CCD 2003": 200, "D Classic": 200, "Cyber Shot": 220,
+    "Portrait 400": 180, "Street 400": 90, "CCD 2003": 200, "D Classic": 200, "Ruby 2009": 260, "Cyber Shot": 220,
     "Pocket Flash": 150, "Super 8": 60, "8mm Mono": 55, "VHS 90s": 110, "DV Cam": 150, "Instant": 130,
     "Instant Cool": 130, "Toy Cam": 90, "Teal Orange": 200, "Noir": 90, "Bleach": 100, "Neon Night": 120
 ]
@@ -630,6 +633,130 @@ func finish(_ input: CIImage, _ film: Film) -> CIImage {
     return image.cropped(to: extent)
 }
 
+// MARK: - Saving
+
+enum Library {
+    /// Albums need full photo access, which needs its own line in Info.plist
+    static var albumsSupported: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "NSPhotoLibraryUsageDescription") != nil
+    }
+
+    static func albums() -> [String] {
+        var names: [String] = []
+        PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: nil)
+            .enumerateObjects { item, _, _ in
+                if let title = item.localizedTitle, !names.contains(title) { names.append(title) }
+            }
+        return names
+    }
+
+    private static func find(_ name: String) -> PHAssetCollection? {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(format: "title = %@", name)
+        return PHAssetCollection.fetchAssetCollections(with: .album, subtype: .albumRegular, options: options).firstObject
+    }
+
+    /// Saves to Photos and, when an album is chosen, adds it there too
+    static func save(_ type: PHAssetResourceType, data: Data? = nil, file: URL? = nil,
+                     completion: @escaping (String) -> Void) {
+        let name: String = stored("album", "")
+        func write(_ useAlbum: Bool) {
+            PHPhotoLibrary.shared().performChanges({
+                let request = PHAssetCreationRequest.forAsset()
+                if let data = data { request.addResource(with: type, data: data, options: nil) }
+                if let file = file { request.addResource(with: type, fileURL: file, options: nil) }
+                if useAlbum, let asset = request.placeholderForCreatedAsset {
+                    let album = find(name).flatMap { PHAssetCollectionChangeRequest(for: $0) }
+                        ?? PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: name)
+                    album.addAssets([asset] as NSArray)
+                }
+            }, completionHandler: { saved, _ in
+                if !saved {
+                    completion(L("ما انحفظ", "Not saved"))
+                } else if useAlbum {
+                    completion(L("انحفظ في ", "Saved to ") + name + " ✓")
+                } else if !name.isEmpty {
+                    completion(L("انحفظ بالصور بس، الألبوم بده وصول كامل", "Saved to Photos only, album needs full access"))
+                } else {
+                    completion(L("انحفظ بالصور ✓", "Saved ✓"))
+                }
+            })
+        }
+        func addOnly() {
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                if status == .authorized || status == .limited {
+                    write(false)
+                } else {
+                    completion(L("فعّل صلاحية الصور من الإعدادات", "Allow Photos access"))
+                }
+            }
+        }
+        if name.isEmpty || !albumsSupported {
+            addOnly()
+        } else {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+                if status == .authorized { write(true) } else { addOnly() }
+            }
+        }
+    }
+}
+
+/// The app keeps its own copy of the last shots, so showing them needs no extra permission
+enum Recent {
+    static let limit = 30
+
+    static var folder: URL {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("recent", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func list() -> [URL] {
+        let all = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return all.sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    private static func newFile(_ ext: String) -> URL {
+        folder.appendingPathComponent("\(Int(Date().timeIntervalSince1970 * 1000)).\(ext)")
+    }
+
+    static func add(photo: Data) {
+        try? photo.write(to: newFile("jpg"))
+        trim()
+    }
+
+    static func add(video: URL) {
+        try? FileManager.default.moveItem(at: video, to: newFile("mov"))
+        trim()
+    }
+
+    static func remove(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func trim() {
+        for url in list().dropFirst(limit) { remove(url) }
+    }
+
+    static func thumbnail(_ url: URL, size: CGFloat = 300) -> UIImage? {
+        if url.pathExtension == "mov" {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: size, height: size)
+            return (try? generator.copyCGImage(at: .zero, actualTime: nil)).map { UIImage(cgImage: $0) }
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: size
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: image)
+    }
+}
+
 // MARK: - Camera
 
 enum Control: String, CaseIterable, Identifiable {
@@ -668,7 +795,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     private let photoEngine = FilmEngine(capacity: 1)
     private var device: AVCaptureDevice?
     private var latestFrame: CIImage?
-    private var currentLook = Look()
+    private var currentLook = Look(film: films[Camera.savedFilm])
     private var frameCount = 0
     // recording state, touched only on the frames queue
     private var writer: AVAssetWriter?
@@ -680,7 +807,25 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     // session queue only
     private var activeLens = -1
 
-    @Published var filmIndex = 0 { didSet { changeFilm() } }
+    @Published var filmIndex = Camera.savedFilm {
+        didSet {
+            keep(films[filmIndex].name, "lastFilm")
+            changeFilm()
+        }
+    }
+    @Published var lastShot: UIImage?
+
+    static var savedFilm: Int {
+        let name: String = stored("lastFilm", "")
+        return films.firstIndex { $0.name == name } ?? 0
+    }
+
+    func refreshLastShot() {
+        DispatchQueue.global(qos: .utility).async {
+            let image = Recent.list().first.flatMap { Recent.thumbnail($0, size: 150) }
+            DispatchQueue.main.async { self.lastShot = image }
+        }
+    }
     @Published var front = false
     @Published var zoom: Double = 1
     @Published var message = ""
@@ -710,6 +855,7 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     func start() {
+        refreshLastShot()
         if !FilmEngine.failure.isEmpty { message = "Metal: " + FilmEngine.failure }
         AVCaptureDevice.requestAccess(for: .video) { granted in
             guard granted else {
@@ -1072,16 +1218,10 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
     }
 
     private func save(video url: URL) {
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                self.show(L("فعّل صلاحية الصور من الإعدادات", "Allow Photos access"))
-                return
-            }
-            PHPhotoLibrary.shared().performChanges({
-                PHAssetCreationRequest.forAsset().addResource(with: .video, fileURL: url, options: nil)
-            }, completionHandler: { saved, _ in
-                self.show(saved ? L("انحفظ الفيديو ✓", "Video saved ✓") : L("ما انحفظ", "Not saved"))
-            })
+        Library.save(.video, file: url) { text in
+            Recent.add(video: url)
+            self.refreshLastShot()
+            self.show(text)
         }
     }
 
@@ -1173,17 +1313,9 @@ final class Camera: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBu
             done(L("ما زبط التحميض", "Develop failed"))
             return
         }
-        PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
-            guard status == .authorized || status == .limited else {
-                self.done(L("فعّل صلاحية الصور من الإعدادات", "Allow Photos access"))
-                return
-            }
-            PHPhotoLibrary.shared().performChanges({
-                PHAssetCreationRequest.forAsset().addResource(with: .photo, data: jpeg, options: nil)
-            }, completionHandler: { saved, _ in
-                self.done(saved ? L("انحفظت بالصور ✓", "Saved ✓") : L("ما انحفظت", "Not saved"))
-            })
-        }
+        Recent.add(photo: jpeg)
+        refreshLastShot()
+        Library.save(.photo, data: jpeg) { text in self.done(text) }
     }
 
     private func done(_ text: String) {
@@ -1311,13 +1443,14 @@ struct CameraScreen: View {
     @State private var showLab = false
     @State private var showShelf = false
     @State private var showSettings = false
+    @State private var showRecent = false
     @State private var pinchBase: Double?
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         ZStack {
             settings.back.ignoresSafeArea()
-            VolumeShutter(enabled: settings.volumeShutter && !showLab && !showShelf && !showSettings) {
+            VolumeShutter(enabled: settings.volumeShutter && !showLab && !showShelf && !showSettings && !showRecent) {
                 camera.shutterPressed(delay: settings.timer)
             }
             .frame(width: 1, height: 1)
@@ -1327,6 +1460,9 @@ struct CameraScreen: View {
         .onAppear { camera.start() }
         .sheet(isPresented: $showLab) { LabWebView().ignoresSafeArea(edges: .bottom) }
         .sheet(isPresented: $showShelf) { Shelf(camera: camera).environmentObject(settings) }
+        .sheet(isPresented: $showRecent, onDismiss: { camera.refreshLastShot() }) {
+            RecentScreen().environmentObject(settings)
+        }
         .sheet(isPresented: $showSettings, onDismiss: { camera.reload() }) {
             SettingsScreen().environmentObject(settings)
         }
@@ -1375,6 +1511,24 @@ struct CameraScreen: View {
                 filmStrip
             }
             modeRow
+                .frame(maxWidth: .infinity)
+                .overlay(recentButton.padding(.leading, 16), alignment: .leading)
+        }
+    }
+
+    private var recentButton: some View {
+        Button { showRecent = true } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.1))
+                if let image = camera.lastShot {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else {
+                    Image(systemName: "photo.on.rectangle").foregroundColor(settings.tint)
+                }
+            }
+            .frame(width: 42, height: 42)
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(settings.tint.opacity(0.6), lineWidth: 1))
         }
     }
 
@@ -1527,14 +1681,18 @@ struct CameraScreen: View {
     }
 
     private var filmStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack {
-                ForEach(stripIndexes, id: \.self) { i in
-                    Chip(title: (settings.favorites.contains(films[i].name) ? "★ " : "") + filmTitle(films[i].name),
-                         selected: camera.filmIndex == i) { camera.filmIndex = i }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack {
+                    ForEach(stripIndexes, id: \.self) { i in
+                        Chip(title: (settings.favorites.contains(films[i].name) ? "★ " : "") + filmTitle(films[i].name),
+                             selected: camera.filmIndex == i) { camera.filmIndex = i }
+                            .id(i)
+                    }
                 }
+                .padding(.horizontal)
             }
-            .padding(.horizontal)
+            .onAppear { proxy.scrollTo(camera.filmIndex, anchor: .center) }
         }
     }
 
@@ -1668,6 +1826,7 @@ struct SettingsScreen: View {
                 }
                 card(L("ثيمات جاهزة", "Themes")) { themes }
                 card(L("الألوان والشكل", "Appearance")) { look }
+                card(L("مكان الحفظ", "Save location")) { AlbumPicker() }
                 card(L("التصوير", "Shooting")) { shooting }
                 card(L("الفيديو", "Video")) { video }
             }
@@ -1838,7 +1997,8 @@ struct CameraIcon: View {
         let instant = group == "فوري"
         let width: CGFloat = instant ? 70 : 82
         let height: CGFloat = instant ? 70 : 54
-        return ZStack {
+        if film.name == "Ruby 2009" { return AnyView(ruby) }
+        return AnyView(ZStack {
             RoundedRectangle(cornerRadius: instant ? 18 : 10)
                 .fill(LinearGradient(colors: [Color(white: 0.85), Color(white: 0.55)], startPoint: .top, endPoint: .bottom))
                 .frame(width: width, height: height)
@@ -1852,7 +2012,205 @@ struct CameraIcon: View {
                 Circle().fill(Color.red).frame(width: 7, height: 7).offset(x: 27, y: -height / 2 + 4)
             }
         }
+        .frame(width: 90, height: 78))
+    }
+
+    /// a slim red compact of the late 2000s
+    private var ruby: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 7)
+                .fill(LinearGradient(colors: [color("D6204E"), color("7E0B28")], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 84, height: 52)
+            Rectangle().fill(Color.white.opacity(0.18)).frame(width: 84, height: 1).offset(y: -6)
+            Circle().fill(Color.black).frame(width: 17, height: 17)
+                .overlay(Circle().stroke(Color(white: 0.8), lineWidth: 2.5))
+                .offset(x: 27, y: -15)
+            RoundedRectangle(cornerRadius: 2).fill(Color(white: 0.85)).frame(width: 13, height: 5).offset(x: 5, y: -17)
+        }
         .frame(width: 90, height: 78)
+    }
+}
+
+// MARK: - Save location
+
+struct AlbumPicker: View {
+    @EnvironmentObject var settings: Settings
+    @State private var names: [String] = []
+    @State private var typed = ""
+    @State private var note = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            row(L("الصور بس (بدون ألبوم)", "Photos only (no album)"), settings.album.isEmpty) { settings.album = "" }
+            ForEach(shown, id: \.self) { name in
+                row(name, settings.album == name) { choose(name) }
+            }
+            HStack {
+                TextField(L("اسم ألبوم جديد", "New album name"), text: $typed)
+                    .textFieldStyle(.roundedBorder)
+                    .foregroundColor(.white)
+                Chip(title: L("اختار", "Use"), selected: true) {
+                    let name = typed.trimmingCharacters(in: .whitespaces)
+                    if !name.isEmpty {
+                        choose(name)
+                        typed = ""
+                    }
+                }
+            }
+            Chip(title: L("اعرض ألبوماتي", "Show my albums"), selected: false) { load() }
+            if !note.isEmpty { Text(note).font(.caption).foregroundColor(.orange) }
+        }
+        .onAppear {
+            if Library.albumsSupported && PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized {
+                names = Library.albums()
+            }
+        }
+    }
+
+    private var shown: [String] {
+        if settings.album.isEmpty || names.contains(settings.album) { return names }
+        return [settings.album] + names
+    }
+
+    private func row(_ title: String, _ selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle").foregroundColor(settings.tint)
+                Text(title).foregroundColor(settings.ink)
+                Spacer()
+            }
+        }
+    }
+
+    private func access(_ then: @escaping () -> Void) {
+        guard Library.albumsSupported else {
+            note = L("ارفع ملف project.yml الجديد وابنِ من جديد", "Upload the new project.yml and rebuild")
+            return
+        }
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
+            DispatchQueue.main.async {
+                if status == .authorized {
+                    note = ""
+                    then()
+                } else {
+                    note = L("من إعدادات الآيفون، فضّة، الصور: اختار وصول كامل", "iPhone Settings, Fidda, Photos: allow Full Access")
+                }
+            }
+        }
+    }
+
+    private func choose(_ name: String) {
+        access {
+            settings.album = name
+            names = Library.albums()
+        }
+    }
+
+    private func load() {
+        access { names = Library.albums() }
+    }
+}
+
+// MARK: - Last shots
+
+struct RecentScreen: View {
+    @EnvironmentObject var settings: Settings
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [URL] = []
+    @State private var thumbs: [URL: UIImage] = [:]
+    @State private var opened: URL?
+    @State private var player: AVPlayer?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text(L("آخر الصور", "Recent")).font(.title2.bold()).foregroundColor(settings.ink)
+                Spacer()
+                Chip(title: opened == nil ? L("تم", "Done") : L("رجوع", "Back"), selected: true) {
+                    if opened == nil { dismiss() } else { close() }
+                }
+            }
+            if let url = opened {
+                viewer(url)
+            } else if files.isEmpty {
+                Spacer()
+                Text(L("لسا ما صورت إشي", "Nothing yet")).foregroundColor(.gray)
+                Spacer()
+            } else {
+                grid
+            }
+        }
+        .padding()
+        .background(settings.back.ignoresSafeArea())
+        .environment(\.layoutDirection, settings.arabic ? .rightToLeft : .leftToRight)
+        .onAppear { reload() }
+        .onDisappear { player?.pause() }
+    }
+
+    private var grid: some View {
+        ScrollView {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                ForEach(files, id: \.self) { url in
+                    Button { show(url) } label: { cell(url) }
+                }
+            }
+        }
+    }
+
+    private func cell(_ url: URL) -> some View {
+        Color.white.opacity(0.08)
+            .aspectRatio(1, contentMode: .fit)
+            .overlay(Group {
+                if let image = thumbs[url] { Image(uiImage: image).resizable().scaledToFill() }
+            })
+            .overlay(Group {
+                if url.pathExtension == "mov" { Image(systemName: "play.circle.fill").font(.title).foregroundColor(.white) }
+            })
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+    }
+
+    @ViewBuilder private func viewer(_ url: URL) -> some View {
+        if url.pathExtension == "mov" {
+            VideoPlayer(player: player)
+        } else if let image = UIImage(contentsOfFile: url.path) {
+            Image(uiImage: image).resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        HStack(spacing: 40) {
+            ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+            Button {
+                Recent.remove(url)
+                close()
+                reload()
+            } label: { Image(systemName: "trash") }
+        }
+        .font(.title2)
+        .foregroundColor(settings.tint)
+        Text(L("الحذف من هون ما بيحذفها من تطبيق الصور", "Deleting here keeps it in Photos"))
+            .font(.caption2)
+            .foregroundColor(.gray)
+    }
+
+    private func show(_ url: URL) {
+        if url.pathExtension == "mov" { player = AVPlayer(url: url) }
+        opened = url
+    }
+
+    private func close() {
+        player?.pause()
+        player = nil
+        opened = nil
+    }
+
+    private func reload() {
+        let list = Recent.list()
+        files = list
+        DispatchQueue.global(qos: .userInitiated).async {
+            for url in list {
+                if let image = Recent.thumbnail(url) {
+                    DispatchQueue.main.async { thumbs[url] = image }
+                }
+            }
+        }
     }
 }
 

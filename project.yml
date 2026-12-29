@@ -26,6 +26,8 @@ targets:
         NSCameraUsageDescription: لتصوير الصور والفيديو
         NSMicrophoneUsageDescription: لتسجيل صوت الفيديو
         NSPhotoLibraryAddUsageDescription: لحفظ صورك
+        NSPhotoLibraryUsageDescription: لحفظ صورك داخل الألبوم اللي بتختاره
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.fidda.app
