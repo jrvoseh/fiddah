@@ -30,7 +30,7 @@ let filmArabic: [String: String] = [
     "Petra Blue": "بترا الأزرق", "Wadi Red": "رم الأحمر", "Golden 200": "ذهبي 200",
     "Portrait 400": "بورتريه 400", "Street 400": "شارع 400", "CCD 2003": "ديجيتال 2003",
     "D Classic": "ديجيتال كلاسيك", "Cyber Shot": "سايبر", "Pocket Flash": "فلاش الجيب",
-    "Super 8": "سوبر 8", "Ruby 2009": "الحمرا 2009", "8mm Mono": "8 ملم أبيض وأسود", "VHS 90s": "فيديو التسعينات",
+    "Super 8": "سوبر 8", "Blue R": "أزرق R", "Ruby 2009": "الحمرا 2009", "8mm Mono": "8 ملم أبيض وأسود", "VHS 90s": "فيديو التسعينات",
     "DV Cam": "كاميرا DV", "Instant": "فوري", "Instant Cool": "فوري بارد", "Toy Cam": "كاميرا لعبة",
     "Teal Orange": "تركواز وبرتقالي", "Noir": "نوار", "Bleach": "باهت سينمائي", "Neon Night": "ليل النيون"
 ]
@@ -125,6 +125,7 @@ let films: [Film] = [
     Film(name: "Petra Blue", wb: [0.9, 1, 1.2], sat: 1.15, tint: [-0.015, 0.005, 0.06], halation: 0.9),
     Film(name: "Wadi Red", sat: 1.1, tint: [0.02, 0, -0.01], red: true, halation: 0.45),
     Film(name: "Golden 200", wb: [1.12, 1, 0.86], sat: 1.15, con: 1.05, htint: [0.02, 0.008, -0.02], vignette: 0.5),
+    Film(name: "Blue R", wb: [0.76, 0.82, 0.87], sat: 0.72, con: 0.75, tint: [-0.01, 0.03, 0.088], htint: [-0.078, -0.016, 0.07], halation: 0.3, fade: 0.135, vignette: 0.5, soft: 0.6),
     Film(name: "Portrait 400", sat: 0.95, con: 0.88, htint: [0.015, 0.004, -0.008], hs: [0.92, 1, 1], fade: 0.03),
     Film(name: "Street 400", con: 1.3, mono: true, vignette: 0.8),
 
@@ -162,7 +163,7 @@ struct Look {
 let filmCrystals: [String: Float] = [
     "Provia": 220, "Velvia": 300, "Astia": 220, "Classic Chrome": 220, "Classic Neg": 120, "Eterna": 200,
     "Acros": 240, "Amman 640T": 150, "Petra Blue": 120, "Wadi Red": 100, "Golden 200": 130,
-    "Portrait 400": 180, "Street 400": 90, "CCD 2003": 200, "D Classic": 200, "Ruby 2009": 260, "Cyber Shot": 220,
+    "Portrait 400": 180, "Street 400": 90, "CCD 2003": 200, "D Classic": 200, "Blue R": 150, "Ruby 2009": 260, "Cyber Shot": 220,
     "Pocket Flash": 150, "Super 8": 60, "8mm Mono": 55, "VHS 90s": 110, "DV Cam": 150, "Instant": 130,
     "Instant Cool": 130, "Toy Cam": 90, "Teal Orange": 200, "Noir": 90, "Bleach": 100, "Neon Night": 120
 ]
@@ -1985,49 +1986,21 @@ struct Shelf: View {
     }
 }
 
-/// Small camera drawings, one shape per group
+/// One drawn camera for each filter (pictures are in Icons.swift)
 struct CameraIcon: View {
     let film: Film
     let group: String
     let hue: Double
 
-    var body: some View {
-        let accent = Color(hue: hue.truncatingRemainder(dividingBy: 1), saturation: film.mono ? 0 : 0.65, brightness: 0.85)
-        let video = group == "8mm و VHS" || group == "سينما"
-        let instant = group == "فوري"
-        let width: CGFloat = instant ? 70 : 82
-        let height: CGFloat = instant ? 70 : 54
-        if film.name == "Ruby 2009" { return AnyView(ruby) }
-        return AnyView(ZStack {
-            RoundedRectangle(cornerRadius: instant ? 18 : 10)
-                .fill(LinearGradient(colors: [Color(white: 0.85), Color(white: 0.55)], startPoint: .top, endPoint: .bottom))
-                .frame(width: width, height: height)
-            Rectangle().fill(accent).frame(width: width, height: 12).offset(y: -height / 2 + 14)
-            Circle().fill(Color.black).frame(width: 36, height: 36).offset(x: video ? -14 : 0, y: 6)
-            Circle().stroke(Color(white: 0.35), lineWidth: 4).frame(width: 36, height: 36).offset(x: video ? -14 : 0, y: 6)
-            Circle().fill(accent.opacity(0.7)).frame(width: 9, height: 9).offset(x: video ? -19 : -5, y: 1)
-            if video {
-                RoundedRectangle(cornerRadius: 3).fill(Color(white: 0.2)).frame(width: 20, height: 22).offset(x: 24, y: 8)
-            } else {
-                Circle().fill(Color.red).frame(width: 7, height: 7).offset(x: 27, y: -height / 2 + 4)
-            }
-        }
-        .frame(width: 90, height: 78))
+    private static let pictures: [String: UIImage] = cameraPictures.compactMapValues { text in
+        Data(base64Encoded: text).flatMap { UIImage(data: $0) }
     }
 
-    /// a slim red compact of the late 2000s
-    private var ruby: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 7)
-                .fill(LinearGradient(colors: [color("D6204E"), color("7E0B28")], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .frame(width: 84, height: 52)
-            Rectangle().fill(Color.white.opacity(0.18)).frame(width: 84, height: 1).offset(y: -6)
-            Circle().fill(Color.black).frame(width: 17, height: 17)
-                .overlay(Circle().stroke(Color(white: 0.8), lineWidth: 2.5))
-                .offset(x: 27, y: -15)
-            RoundedRectangle(cornerRadius: 2).fill(Color(white: 0.85)).frame(width: 13, height: 5).offset(x: 5, y: -17)
-        }
-        .frame(width: 90, height: 78)
+    var body: some View {
+        Image(uiImage: CameraIcon.pictures[film.name] ?? UIImage())
+            .resizable()
+            .scaledToFit()
+            .frame(width: 90, height: 78)
     }
 }
 

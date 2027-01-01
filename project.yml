@@ -14,6 +14,7 @@ targets:
     platform: iOS
     sources:
       - App.swift
+      - Icons.swift
       - Assets.xcassets
       - path: index.html
         buildPhase: resources
